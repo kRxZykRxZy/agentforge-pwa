@@ -34,7 +34,7 @@ RUN npm install --include=dev react-markdown remark-gfm \
     && chmod 0777 /workspace /tmp/agentforge
 
 RUN python3 - <<'PY'
-import os, base64
+import os, base64, time
 root='/app'
 excluded={'node_modules','dist','.git','.cache','coverage','__pycache__'}
 allowed={'.js','.mjs','.cjs','.ts','.tsx','.jsx','.json','.css','.html','.md','.py','.yml','.yaml','.txt','.sql','.svg','.example'}
@@ -56,6 +56,7 @@ for base, dirs, names in os.walk(root, followlinks=True):
         for offset in range(0,len(data),360):
             chunk=base64.b64encode(data[offset:offset+360]).decode('ascii')
             print(f'AF_CHUNK\\t{rel}\\t{offset}\\t{chunk}', flush=True)
+            time.sleep(0.02)
         print(f'AF_END\\t{rel}', flush=True)
 PY
 
