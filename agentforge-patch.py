@@ -111,3 +111,5 @@ if agent_source.exists():
     for i, line in enumerate(lines):
         if any(term in line for term in ('tool_calls', 'executeTool', 'streamCompletion', 'tool_call_id')):
             print(f'AGENT_SOURCE {i+1}: ' + '\\n'.join(f'{j+1}: {lines[j]}' for j in range(max(0,i-5), min(len(lines),i+13))))
+
+print('AGENT_TOOL_LOOP: ' + '\\n'.join(f'{i+1}: {line}' for i, line in enumerate(agent_source.read_text().splitlines()[174:220], start=174)))
