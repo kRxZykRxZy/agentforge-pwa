@@ -1,76 +1,25 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import {
+  runSandboxCommand,
+  readWorkspaceFile,
+  writeWorkspaceFile,
+  listWorkspaceFiles,
+  searchWorkspaceFiles
+} from './daytona.js';
 
 const execFileAsync = promisify(execFile);
-
-const runnerUrl = (process.env.RUNNER_URL || 'http://127.0.0.1:3020').replace(/\/$/, '');
-const runnerToken = process.env.RUNNER_TOKEN || 'development-runner-token';
-
-async function runnerRequest(route, options = {}) {
-  const response = await fetch(`${runnerUrl}${route}`, {
-    ...options,
-    headers: {
-      'content-type': 'application/json',
-      'x-runner-token': runnerToken,
-      ...(options.headers || {})
-    },
-    signal: options.signal
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `Runner returned HTTP ${response.status}`);
-  return data;
-}
-
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
-
-async function runnerExec(command, cwd = '.', timeout_ms = 120000, signal, onOutput) {
-  const response = await fetch(`${runnerUrl}/exec`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-runner-token': runnerToken },
-    body: JSON.stringify({ command, cwd, timeout_ms }),
-    signal
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(body.error || `Runner returned HTTP ${response.status}`);
-  }
-  if (!response.body) throw new Error('Runner did not return a command stream.');
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let pending = '';
-  let result = null;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    pending += decoder.decode(value, { stream: true });
-    const lines = pending.split('\n');
-    pending = lines.pop() || '';
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      const item = JSON.parse(line);
-      if (item.type === 'output') onOutput?.(item);
-      if (item.type === 'result') result = item.result;
-    }
-  }
-  pending += decoder.decode();
-  if (pending.trim()) {
-    const item = JSON.parse(pending);
-    if (item.type === 'output') onOutput?.(item);
-    if (item.type === 'result') result = item.result;
-  }
-  if (!result) throw new Error('Runner stream ended without an exit result.');
-  return result;
-}
 
 export const TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
       name: 'shell_exec',
-      description: 'Execute a Bash command with full shell access inside the isolated AgentForge runner container. Git, Node.js, npm, Python and common Unix tools are installed. The shared project directory is /workspace. Commands can create, edit, build, test and run projects. This is a real shell, not a command allowlist.',
+      description: 'Execute a Bash command in this conversation\'s persistent Daytona Linux sandbox. The /workspace filesystem, running processes and shell session are shared across turns and with subagents. Node.js, npm, Git, Python 3 and common Unix tools are available.',
       parameters: obj({
         command: { type: 'string', description: 'Bash command to run.' },
-        cwd: { type: 'string', description: 'Working directory relative to /workspace. Defaults to .' },
+        cwd: { type: 'string', description: 'Optional working directory relative to /workspace. If omitted, keep the current shell directory.' },
         timeout_ms: { type: 'integer', minimum: 1000, maximum: 600000, description: 'Timeout in milliseconds; maximum 600000.' }
       }, ['command'])
     }
@@ -79,7 +28,7 @@ export const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'read_file',
-      description: 'Read a UTF-8 text file from /workspace. File size limit is 1 MB.',
+      description: 'Read a UTF-8 text file from the shared Daytona /workspace. File size limit is 1 MB.',
       parameters: obj({ path: { type: 'string', description: 'Workspace-relative path.' } }, ['path'])
     }
   },
@@ -87,7 +36,7 @@ export const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: 'Create or replace a UTF-8 text file in /workspace, creating parent directories as needed. File size limit is 1 MB.',
+      description: 'Create or replace a UTF-8 text file in the shared Daytona /workspace, creating parent directories as needed. File size limit is 1 MB.',
       parameters: obj({ path: { type: 'string', description: 'Workspace-relative path.' }, content: { type: 'string', description: 'Complete file content.' } }, ['path', 'content'])
     }
   },
@@ -95,7 +44,7 @@ export const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'list_files',
-      description: 'List a workspace directory recursively. node_modules, dist, and large git internals are skipped.',
+      description: 'List a directory in the shared Daytona /workspace recursively. node_modules, dist, and large git internals are skipped.',
       parameters: obj({ path: { type: 'string', description: 'Directory path relative to /workspace; defaults to .' }, depth: { type: 'integer', minimum: 1, maximum: 6 } })
     }
   },
@@ -103,7 +52,7 @@ export const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'search_files',
-      description: 'Search text file contents under /workspace and return matching line numbers.',
+      description: 'Search text file contents under the shared Daytona /workspace and return matching line numbers.',
       parameters: obj({ query: { type: 'string', description: 'Case-insensitive text to find.' } }, ['query'])
     }
   },
@@ -111,16 +60,16 @@ export const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'git_status',
-      description: 'Return git status for a repository in the workspace.',
-      parameters: obj({ cwd: { type: 'string', description: 'Repository path relative to /workspace; defaults to .' } })
+      description: 'Return git status for a repository in the shared Daytona workspace.',
+      parameters: obj({ cwd: { type: 'string', description: 'Optional repository path relative to /workspace; otherwise use the current shell directory.' } })
     }
   },
   {
     type: 'function',
     function: {
       name: 'git_diff',
-      description: 'Return the current git diff for a repository in the workspace.',
-      parameters: obj({ cwd: { type: 'string', description: 'Repository path relative to /workspace; defaults to .' }, staged: { type: 'boolean', description: 'Show staged changes only.' } })
+      description: 'Return the current git diff for a repository in the shared Daytona workspace.',
+      parameters: obj({ cwd: { type: 'string', description: 'Optional repository path relative to /workspace; otherwise use the current shell directory.' }, staged: { type: 'boolean', description: 'Show staged changes only.' } })
     }
   },
   {
@@ -128,14 +77,14 @@ export const TOOL_DEFINITIONS = [
     function: {
       name: 'git_log',
       description: 'Show recent git commit history.',
-      parameters: obj({ cwd: { type: 'string', description: 'Repository path relative to /workspace; defaults to .' }, limit: { type: 'integer', minimum: 1, maximum: 30 } })
+      parameters: obj({ cwd: { type: 'string', description: 'Optional repository path relative to /workspace; otherwise use the current shell directory.' }, limit: { type: 'integer', minimum: 1, maximum: 30 } })
     }
   },
   {
     type: 'function',
     function: {
       name: 'search_web',
-      description: 'Search the public web for current information. Returns a concise list of result titles, URLs, snippets and dates. Use this when the task needs external research or up-to-date facts.',
+      description: 'Search the public web for current information. Returns result titles, URLs, snippets and dates.',
       parameters: obj({
         query: { type: 'string', description: 'Search query.' },
         max_results: { type: 'integer', minimum: 1, maximum: 10, description: 'Maximum results to return; defaults to 5.' }
@@ -146,31 +95,50 @@ export const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'http_get',
-      description: 'Fetch a public or internal HTTP(S) URL and return its status, content type and a truncated text body. Use this for API and website checks.',
+      description: 'Fetch an HTTP(S) URL and return its status, content type and a truncated text body. Use this for API and website checks.',
       parameters: obj({ url: { type: 'string', description: 'Absolute HTTP or HTTPS URL.' } }, ['url'])
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'spawn_subagent',
+      description: 'Delegate a focused independent task to a subagent. It shares this conversation\'s Daytona sandbox, files, shell and Git workspace. Subagents cannot create further subagents. Use for parallelisable research, review or implementation subtasks; maximum 3 subagents per run.',
+      parameters: obj({
+        task: { type: 'string', description: 'A specific, self-contained task with the expected result.' },
+        model: { type: 'string', description: 'Optional model ID. Defaults to the parent agent model.' }
+      }, ['task'])
     }
   }
 ];
 
-export async function executeTool(name, args, signal, onOutput) {
+export async function executeTool(name, args, signal, onOutput, environment) {
+  if (!environment && !['search_web', 'http_get'].includes(name)) {
+    throw new Error('This tool requires an active Daytona conversation workspace.');
+  }
   switch (name) {
     case 'shell_exec':
-      return runnerExec(args.command, args.cwd || '.', args.timeout_ms || 120000, signal, onOutput);
+      return runSandboxCommand(environment, args.command, {
+        cwd: args.cwd,
+        timeoutMs: args.timeout_ms || 120000,
+        signal,
+        onOutput
+      });
     case 'read_file':
-      return runnerRequest(`/file?path=${encodeURIComponent(args.path)}`, { signal });
+      return readWorkspaceFile(environment, args.path);
     case 'write_file':
-      return runnerRequest('/file', { method: 'PUT', body: JSON.stringify({ path: args.path, content: args.content }), signal });
+      return writeWorkspaceFile(environment, args.path, args.content);
     case 'list_files':
-      return runnerRequest(`/tree?path=${encodeURIComponent(args.path || '.')}&depth=${encodeURIComponent(args.depth || 4)}`, { signal });
+      return listWorkspaceFiles(environment, args.path || '.', args.depth || 4);
     case 'search_files':
-      return runnerRequest(`/search?q=${encodeURIComponent(args.query)}`, { signal });
+      return searchWorkspaceFiles(environment, args.query);
     case 'git_status':
-      return runnerExec('git status --short --branch', args.cwd || '.', 30000, signal, onOutput);
+      return runSandboxCommand(environment, 'git status --short --branch', { cwd: args.cwd, timeoutMs: 30000, signal, onOutput });
     case 'git_diff':
-      return runnerExec(args.staged ? 'git diff --cached' : 'git diff', args.cwd || '.', 30000, signal, onOutput);
+      return runSandboxCommand(environment, args.staged ? 'git diff --cached' : 'git diff', { cwd: args.cwd, timeoutMs: 30000, signal, onOutput });
     case 'git_log': {
       const limit = Math.max(1, Math.min(30, Number(args.limit || 10)));
-      return runnerExec(`git log -${limit} --oneline --decorate`, args.cwd || '.', 30000, signal, onOutput);
+      return runSandboxCommand(environment, `git log -${limit} --oneline --decorate`, { cwd: args.cwd, timeoutMs: 30000, signal, onOutput });
     }
     case 'search_web': {
       const query = String(args.query || '').trim();
@@ -184,7 +152,7 @@ export async function executeTool(name, args, signal, onOutput) {
         'with DDGS() as ddgs:',
         '    results = list(ddgs.text(query, max_results=max_results))',
         'print(json.dumps(results))'
-      ].join('\n');
+      ].join('\\n');
       const { stdout } = await execFileAsync('python3', ['-c', pythonCode, query, String(maxResults)], {
         timeout: 30000,
         maxBuffer: 1024 * 1024,
@@ -201,8 +169,24 @@ export async function executeTool(name, args, signal, onOutput) {
         }))
       };
     }
-    case 'http_get':
-      return runnerRequest(`/http?url=${encodeURIComponent(args.url)}`, { signal });
+    case 'http_get': {
+      const target = new URL(String(args.url || ''));
+      if (!['http:', 'https:'].includes(target.protocol)) throw new Error('Only HTTP and HTTPS URLs are supported.');
+      const timeout = AbortSignal.timeout(20000);
+      const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const response = await fetch(target, { signal: combinedSignal, redirect: 'follow' });
+      const body = (await response.text()).slice(0, 40000);
+      return {
+        status: response.status,
+        ok: response.ok,
+        content_type: response.headers.get('content-type') || '',
+        url: response.url,
+        body,
+        truncated: body.length >= 40000
+      };
+    }
+    case 'spawn_subagent':
+      throw new Error('Subagents must be started by the parent agent orchestrator.');
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
