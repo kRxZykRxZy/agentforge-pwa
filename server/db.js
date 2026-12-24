@@ -36,7 +36,9 @@ CREATE TABLE IF NOT EXISTS conversations (
   mode TEXT NOT NULL,
   title TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  daytona_sandbox_id TEXT,
+  daytona_session_id TEXT
 );
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
@@ -77,6 +79,10 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
 `);
 
+const conversationColumns = new Set(db.prepare('PRAGMA table_info(conversations)').all().map((column) => column.name));
+if (!conversationColumns.has('daytona_sandbox_id')) db.exec('ALTER TABLE conversations ADD COLUMN daytona_sandbox_id TEXT');
+if (!conversationColumns.has('daytona_session_id')) db.exec('ALTER TABLE conversations ADD COLUMN daytona_session_id TEXT');
+
 const now = () => new Date().toISOString();
 export const createId = () => crypto.randomUUID();
 
@@ -115,6 +121,11 @@ export function createRun({ conversationId, mode, prompt, executorModel, reviewe
     duration_hours, created_at, updated_at, expires_at) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)`)
     .run(id, conversationId, mode, prompt, executorModel, reviewerModel, durationHours, timestamp, timestamp, expiresAt);
   return db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
+}
+
+export function setConversationSandbox(conversationId, sandboxId, sessionId = null) {
+  db.prepare('UPDATE conversations SET daytona_sandbox_id = ?, daytona_session_id = ?, updated_at = ? WHERE id = ?')
+    .run(sandboxId, sessionId, now(), conversationId);
 }
 
 export function getRun(id) {
