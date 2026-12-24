@@ -115,14 +115,158 @@ agent_path.write_text(agent)
 print("Enabled parallel_tool_calls for AgentForge model requests.")
 
 
-for source_name, ranges in {
-    "src/App.tsx": [(180, 420)],
-    "server/index.js": [(1, 260)],
-    "server/db.js": [(1, 240)]
-}.items():
-    source_path = Path('/app') / source_name
-    if source_path.exists():
-        lines = source_path.read_text().splitlines()
-        for start, end in ranges:
-            if start <= len(lines):
-                print(f"INSPECT2 {source_name} {start}-{min(end,len(lines))}: " + "\\\\n".join(f"{i+1}: {lines[i]}" for i in range(start-1, min(end,len(lines)))))
+tools_path = Path("/app/server/tools.js")
+tools_source = tools_path.read_text()
+import_marker = "const runnerUrl ="
+if "from 'node:child_process'" not in tools_source:
+    if tools_source.count(import_marker) != 1:
+        raise SystemExit("Could not find tools.js import insertion point.")
+    tools_source = tools_source.replace(import_marker, "import { execFile } from 'node:child_process';\nimport { promisify } from 'node:util';\n\nconst execFileAsync = promisify(execFile);\n\n" + import_marker, 1)
+
+search_definition = """  {
+    type: 'function',
+    function: {
+      name: 'search_web',
+      description: 'Search the public web for current information. Returns a concise list of result titles, URLs, snippets and dates. Use this when the task needs external research or up-to-date facts.',
+      parameters: obj({
+        query: { type: 'string', description: 'Search query.' },
+        max_results: { type: 'integer', minimum: 1, maximum: 10, description: 'Maximum results to return; defaults to 5.' }
+      }, ['query'])
+    }
+  },
+"""
+if "name: 'search_web'" not in tools_source:
+    http_definition = "  {\n    type: 'function',\n    function: {\n      name: 'http_get',"
+    if tools_source.count(http_definition) != 1:
+        raise SystemExit("Could not find http_get definition to insert search_web.")
+    tools_source = tools_source.replace(http_definition, search_definition + http_definition, 1)
+
+search_case = """    case 'search_web': {
+      const query = String(args.query || '').trim();
+      if (!query || query.length > 500) throw new Error('Search query must be between 1 and 500 characters.');
+      const maxResults = Math.max(1, Math.min(10, Number(args.max_results || 5)));
+      const pythonCode = [
+        'import json, sys',
+        'from ddgs import DDGS',
+        'query = sys.argv[1]',
+        'max_results = int(sys.argv[2])',
+        'with DDGS() as ddgs:',
+        '    results = list(ddgs.text(query, max_results=max_results))',
+        'print(json.dumps(results))'
+      ].join('\\n');
+      const { stdout } = await execFileAsync('python3', ['-c', pythonCode, query, String(maxResults)], {
+        timeout: 30000,
+        maxBuffer: 1024 * 1024,
+        signal
+      });
+      const results = JSON.parse(stdout || '[]');
+      return {
+        query,
+        results: results.map(item => ({
+          title: item.title || '',
+          url: item.href || item.url || '',
+          snippet: item.body || item.snippet || '',
+          date: item.date || null
+        }))
+      };
+    }
+"""
+if "case 'search_web':" not in tools_source:
+    http_case = "    case 'http_get':\n      return runnerRequest"
+    if tools_source.count(http_case) != 1:
+        raise SystemExit("Could not find http_get execution case.")
+    tools_source = tools_source.replace(http_case, search_case + http_case, 1)
+tools_path.write_text(tools_source)
+print("Added the search_web tool using Python's ddgs package.")
+
+agent_path = Path('/app/server/agent.js')
+agent = agent_path.read_text()
+old_tool_choice = "    params.tool_choice = 'auto';"
+new_tool_choice = "    params.tool_choice = 'auto';\n    params.parallel_tool_calls = true;"
+if agent.count(old_tool_choice) != 1:
+    raise SystemExit(f"parallel tool-call request flag: expected one match, found {agent.count(old_tool_choice)}")
+agent = agent.replace(old_tool_choice, new_tool_choice, 1)
+agent_prompt_line = "- You can inspect, create, edit, build, test and run files. Use the dedicated file and Git tools when convenient."
+if "Use search_web for external web research" not in agent:
+    if agent.count(agent_prompt_line) != 1:
+        raise SystemExit("Could not find agent prompt insertion point.")
+    agent = agent.replace(agent_prompt_line, agent_prompt_line + "\n- Use search_web for external web research and current facts; cite result URLs in your final response. Use http_get when you need to inspect a specific URL.", 1)
+agent_path.write_text(agent)
+print("Enabled parallel tool-call requests and documented web search for the agent.")
+
+app_path = Path("/app/src/App.tsx")
+app = app_path.read_text()
+old_pairing = "const pending = [...items].reverse().find(item => !item.paired && item.event.name === event.name);"
+new_pairing = "const pending = [...items].reverse().find(item => !item.paired && item.event.id === event.id);"
+if old_pairing in app:
+    app = app.replace(old_pairing, new_pairing, 1)
+
+timeline_marker = "  const onPromptKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {"
+timeline_code = """  const chatTimeline = [
+    ...messages.filter(message => message.role !== 'tool').map(message => ({
+      kind: 'message' as const,
+      timestamp: message.created_at,
+      message
+    })),
+    ...toolCallPairs.map(({ event, paired }, index) => ({
+      kind: 'tool' as const,
+      timestamp: event.created_at || '',
+      key: String(event.id ?? index),
+      event,
+      paired,
+      streamedOutput: events.filter(candidate => candidate.type === 'tool_output' && candidate.id === event.id)
+        .map(candidate => (candidate.stream === 'stderr' ? '[stderr] ' : '') + (candidate.text || '')).join('')
+    }))
+  ].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+
+"""
+if "const chatTimeline = [" not in app:
+    if app.count(timeline_marker) != 1:
+        raise SystemExit("Could not find chat timeline insertion point.")
+    app = app.replace(timeline_marker, timeline_code + timeline_marker, 1)
+
+old_feed = """{toolCallPairs.length > 0 && <div className="tool-call-feed"><div className="tool-feed-label">TOOL CALLS</div>{toolCallPairs.map(({ event, paired }, index) => <ToolEvent key={index} event={event} paired={paired} />)}</div>}
+                    {messages.map(message => <MessageBubble key={message.id} message={message} />)}"""
+new_feed = """{chatTimeline.map(item => item.kind === 'message'
+                      ? <MessageBubble key={item.message.id} message={item.message} />
+                      : <ToolEvent key={item.key} event={item.event} paired={item.paired} streamedOutput={item.streamedOutput} />)}"""
+if old_feed not in app:
+    raise SystemExit("Could not find the separate tool-call feed renderer.")
+app = app.replace(old_feed, new_feed, 1)
+
+refresh_marker = "  useEffect(() => {\n    bottomRef.current?.scrollIntoView"
+refresh_code = """  useEffect(() => {
+    if (!authenticated || !currentRun || !conversationId || ['completed', 'failed', 'cancelled'].includes(currentRun.status)) return;
+    let cancelled = false;
+    const refreshLatest = async () => {
+      try {
+        const [history, runResult] = await Promise.all([
+          jsonFetch<{ events: LiveEvent[] }>('/api/runs/' + currentRun.id + '/events/history'),
+          jsonFetch<{ run: Run }>('/api/runs/' + currentRun.id)
+        ]);
+        if (cancelled) return;
+        setEvents(old => {
+          const merged = new Map<string, LiveEvent>();
+          for (const event of [...old, ...history.events]) {
+            if (event.id !== undefined) merged.set(String(event.id), event);
+          }
+          return [...merged.values()].sort((a, b) => Number(a.id) - Number(b.id)).slice(-400);
+        });
+        setCurrentRun(runResult.run);
+        await loadMessages(conversationId);
+      } catch {
+        // The live event stream remains the primary update path; retry on the next poll.
+      }
+    };
+    const timer = window.setInterval(refreshLatest, 2500);
+    void refreshLatest();
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [authenticated, currentRun?.id, currentRun?.status, conversationId, loadMessages]);
+
+"""
+if "const refreshLatest = async () =>" not in app:
+    if app.count(refresh_marker) != 1:
+        raise SystemExit("Could not find auto-refresh insertion point.")
+    app = app.replace(refresh_marker, refresh_code + refresh_marker, 1)
+app_path.write_text(app)
+print("Moved tool calls into chronological chat order and added a 2.5-second recovery refresh for events, run state and messages.")
