@@ -3,12 +3,16 @@ import {
   db, appendMessage, getMessages, getRun, updateRun, emitEvent
 } from './db.js';
 import { TOOL_DEFINITIONS, executeTool } from './tools.js';
+import { randomUUID } from 'node:crypto';
+import { getConversationEnvironment, pauseConversationSandbox, terminateConversationCommands } from './daytona.js';
 
 const baseURL = process.env.FREEINFERENCE_BASE_URL || 'https://freeinference.org/v1';
 const configuredToolLimit = Number(process.env.MAX_AGENT_TOOL_CALLS ?? 30);
 const configuredReviewInterval = Number(process.env.PERSISTENT_REVIEW_INTERVAL_SECONDS ?? 30);
 const configuredMaxPersistentHours = Number(process.env.PERSISTENT_MAX_HOURS ?? 24);
 const maxToolCalls = Number.isFinite(configuredToolLimit) ? Math.max(1, Math.floor(configuredToolLimit)) : 30;
+const maxSubagents = 3;
+const subagentToolLimit = 12;
 const reviewIntervalSeconds = Number.isFinite(configuredReviewInterval) ? Math.max(5, Math.floor(configuredReviewInterval)) : 30;
 const maxPersistentHours = Number.isFinite(configuredMaxPersistentHours) ? Math.max(1, Math.min(24, Math.floor(configuredMaxPersistentHours))) : 24;
 const activeRuns = new Map();
@@ -26,14 +30,16 @@ export async function fetchProviderModels() {
   return (result.data || []).map((model) => ({ id: model.id, owned_by: model.owned_by || null }));
 }
 
-const agentSystemPrompt = `You are AgentForge, an autonomous software and research agent working inside a dedicated Docker runner container.
+const agentSystemPrompt = `You are AgentForge, an autonomous software and research agent working inside a dedicated persistent Daytona Linux sandbox.
 
 WORKSPACE
-- The persistent project workspace is /workspace. Use it as the default working directory.
-- You have a real Bash shell, Node.js, npm, Git, Python 3 and common Unix tools through shell_exec.
+- Each Agent or Persistent conversation owns one persistent Daytona sandbox. Its /workspace filesystem, running processes and shell session survive pauses and later turns.
+- The backend resumes the same sandbox when a new question arrives, and pauses it after a run finishes. Chat mode has no sandbox.
+- You have Bash, Node.js, npm, Git, Python 3 and common Unix tools through shell_exec.
 - You can inspect, create, edit, build, test and run files. Use the dedicated file and Git tools when convenient.
+- You may delegate focused tasks with spawn_subagent. Subagents share this exact sandbox and workspace; they cannot create nested subagents.
 - Use search_web for external web research and current facts; cite result URLs in your final response. Use http_get when you need to inspect a specific URL.
-- The shell is isolated in a separate container. It is not the user's host machine. Do not claim to have accessed the host.
+- The sandbox is isolated from the user's host machine. Do not claim to have accessed the host.
 
 WORKING RULES
 - First inspect the existing workspace before changing anything. Preserve existing user work.
@@ -141,14 +147,93 @@ function monitorPausedDeadline(runId) {
 
 async function waitWhilePaused(runId, signal) {
   while (currentStatus(runId) === 'paused' && !signal.aborted) {
+    const run = getRun(runId);
+    if (run?.conversation_id) {
+      await pauseConversationSandbox(run.conversation_id).catch((error) => {
+        emitEvent(runId, 'sandbox_pause_error', { message: error instanceof Error ? error.message : 'Could not pause Daytona workspace.' });
+      });
+    }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
   return !signal.aborted && !['cancelled', 'failed', 'completed'].includes(currentStatus(runId));
 }
 
+const subagentSystemPrompt = `You are a focused AgentForge subagent. Complete only the task assigned by the parent agent. You share the parent's persistent Daytona sandbox, /workspace filesystem, shell session and Git state. Inspect existing files before editing and avoid overwriting unrelated work. Use tools to make and verify concrete progress. You cannot create or delegate to other agents. Return a concise summary with files changed, checks run and any remaining issues.`;
+const subagentTools = TOOL_DEFINITIONS.filter((tool) => tool.function?.name !== 'spawn_subagent');
+
+async function runSubagent(run, task, model, signal, environment, parentToolCallId) {
+  const subagentId = randomUUID();
+  const messages = [
+    { role: 'system', content: subagentSystemPrompt },
+    { role: 'user', content: task }
+  ];
+  let toolCallCount = 0;
+  emitEvent(run.id, 'subagent_start', { subagent_id: subagentId, parent_tool_call_id: parentToolCallId, task, model });
+
+  try {
+    for (let step = 0; step < subagentToolLimit; step += 1) {
+      if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) throw new Error('Subagent cancelled because the parent run stopped.');
+      if (!(await waitWhilePaused(run.id, signal))) throw new Error('Subagent paused or cancelled with its parent run.');
+      const result = await streamCompletion({
+        model,
+        messages,
+        tools: subagentTools,
+        signal,
+        onToken: (token) => emitEvent(run.id, 'subagent_token', { subagent_id: subagentId, token, model })
+      });
+      messages.push({ role: 'assistant', content: result.content || '', ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}) });
+      if (!result.toolCalls.length) {
+        const finalText = result.content || 'Subagent finished without a text response.';
+        emitEvent(run.id, 'subagent_complete', { subagent_id: subagentId, parent_tool_call_id: parentToolCallId, tool_calls: toolCallCount, result: safeJson(finalText, 6000) });
+        return { subagent_id: subagentId, task, result: finalText, tool_calls: toolCallCount, success: true };
+      }
+
+      for (const call of result.toolCalls) {
+        toolCallCount += 1;
+        if (toolCallCount > subagentToolLimit) throw new Error(`Subagent reached its tool-call limit of ${subagentToolLimit}.`);
+        const toolName = call.function?.name || 'unknown';
+        let args;
+        try { args = JSON.parse(call.function?.arguments || '{}'); } catch { args = null; }
+        const eventId = `subagent-${subagentId}-${call.id || toolCallCount}`;
+        emitEvent(run.id, 'tool_start', {
+          id: eventId, name: toolName, arguments: args ?? call.function?.arguments ?? '',
+          model, subagent_id: subagentId, subagent_task: task
+        });
+        const started = Date.now();
+        let output;
+        try {
+          if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments were not a valid JSON object.');
+          output = await executeTool(toolName, args, signal, (chunk) => emitEvent(run.id, 'tool_output', {
+            id: eventId, name: toolName, subagent_id: subagentId, ...chunk
+          }), environment);
+        } catch (error) {
+          output = { error: error instanceof Error ? error.message : 'Subagent tool execution failed.' };
+        }
+        const outputText = safeJson(output);
+        messages.push({ role: 'tool', tool_call_id: call.id, name: toolName, content: outputText });
+        emitEvent(run.id, 'tool_end', {
+          id: eventId, name: toolName, duration_ms: Date.now() - started,
+          output: outputText, success: !output?.error, subagent_id: subagentId
+        });
+      }
+    }
+    throw new Error(`Subagent reached its tool-call limit of ${subagentToolLimit} without completing.`);
+  } catch (error) {
+    emitEvent(run.id, 'subagent_error', {
+      subagent_id: subagentId,
+      parent_tool_call_id: parentToolCallId,
+      message: error instanceof Error ? error.message : 'Subagent failed.'
+    });
+    throw error;
+  }
+}
+
 async function executeAgentTurn(run, signal, cycle = 1) {
   const model = run.executor_model;
+  if (!(await waitWhilePaused(run.id, signal))) return;
+  const environment = await getConversationEnvironment(run.conversation_id);
   let toolCallCount = 0;
+  let subagentCount = 0;
   for (let step = 0; step < maxToolCalls; step += 1) {
     if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return;
     if (!(await waitWhilePaused(run.id, signal))) return;
@@ -201,7 +286,17 @@ async function executeAgentTurn(run, signal, cycle = 1) {
       let output;
       try {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments were not a valid JSON object.');
-        output = await executeTool(toolName, args, signal, (chunk) => emitEvent(run.id, 'tool_output', { id: call.id, name: toolName, ...chunk }));
+        if (toolName === 'spawn_subagent') {
+          if (subagentCount >= maxSubagents) throw new Error(`A run can create at most ${maxSubagents} subagents.`);
+          const task = String(args.task || '').trim();
+          if (!task || task.length > 12000) throw new Error('Subagent task must be between 1 and 12,000 characters.');
+          const requestedModel = args.model ? String(args.model).trim() : model;
+          if (!/^[a-zA-Z0-9._:/-]+$/.test(requestedModel) || requestedModel.length > 160) throw new Error('Invalid subagent model ID.');
+          subagentCount += 1;
+          output = await runSubagent(run, task, requestedModel, signal, environment, call.id);
+        } else {
+          output = await executeTool(toolName, args, signal, (chunk) => emitEvent(run.id, 'tool_output', { id: call.id, name: toolName, ...chunk }), environment);
+        }
       } catch (error) {
         output = { error: error instanceof Error ? error.message : 'Tool execution failed.' };
       }
@@ -334,6 +429,10 @@ async function runPersistent(initialRun, signal) {
       role: 'system',
       content: `Supervisor review after cycle ${cycle}:\n${review.findings.map((item) => `- ${item}`).join('\n')}\n\nNext instruction: ${review.next_instruction || 'Continue checking the goal for missing implementation and validation.'}`
     });
+    await pauseConversationSandbox(run.conversation_id).catch((error) => {
+      emitEvent(run.id, 'sandbox_pause_error', { message: error instanceof Error ? error.message : 'Could not pause Daytona workspace.' });
+    });
+    emitEvent(run.id, 'sandbox_paused', { reason: 'between_persistent_cycles' });
     const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
     emitEvent(run.id, 'persistent_wait', { seconds: Math.min(reviewIntervalSeconds, remaining), remaining_seconds: remaining });
     if (remaining > 0 && !await sleepWithControl(run.id, Math.min(reviewIntervalSeconds, remaining), signal)) return;
@@ -364,6 +463,16 @@ async function performRun(run, signal) {
     updateRun(run.id, { status: 'failed', error: message, ended_at: new Date().toISOString(), updated_at: new Date().toISOString() });
     emitEvent(run.id, 'error', { message });
     emitEvent(run.id, 'status', { status: 'failed', error: message });
+  } finally {
+    if (run.mode !== 'chat') {
+      if (currentStatus(run.id) === 'cancelled') await terminateConversationCommands(run.conversation_id);
+      try {
+        const state = await pauseConversationSandbox(run.conversation_id);
+        if (state.paused) emitEvent(run.id, 'sandbox_paused', { reason: 'run_finished', state: state.state });
+      } catch (error) {
+        emitEvent(run.id, 'sandbox_pause_error', { message: error instanceof Error ? error.message : 'Could not pause Daytona workspace.' });
+      }
+    }
   }
 }
 
@@ -377,7 +486,7 @@ export function startBackgroundRun(runId) {
   return true;
 }
 
-export function controlRun(runId, action) {
+export async function controlRun(runId, action) {
   const run = getRun(runId);
   if (!run) throw new Error('Run not found.');
   if (action === 'pause') {
@@ -389,6 +498,7 @@ export function controlRun(runId, action) {
   }
   if (action === 'resume') {
     if (run.mode !== 'persistent' || run.status !== 'paused') throw new Error('Run is not paused.');
+    await getConversationEnvironment(run.conversation_id);
     clearPausedDeadline(runId);
     updateRun(runId, { status: 'running', updated_at: new Date().toISOString() });
     emitEvent(runId, 'status', { status: 'running' });
