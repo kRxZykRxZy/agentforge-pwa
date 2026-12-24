@@ -26,7 +26,8 @@
     "react-dom": "^19.1.1",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
-    "@daytona/sdk": "^2.0.0"
+    "@daytona/sdk": "^2.0.0",
+    "ws": "^8.18.3"
   },
   "devDependencies": {
     "@types/react": "^19.1.12",
