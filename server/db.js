@@ -1,0 +1,167 @@
+import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { restoreDatabaseSnapshot, startDatabasePersistence, scheduleDatabaseSnapshot } from './persistence.js';
+
+const dbPath = path.resolve(process.env.DATABASE_PATH || './data/agentforge.sqlite');
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+await restoreDatabaseSnapshot(dbPath);
+const rawDb = new Database(dbPath);
+rawDb.pragma('journal_mode = WAL');
+rawDb.pragma('foreign_keys = ON');
+rawDb.pragma('busy_timeout = 5000');
+
+// Keep SQLite as the fast single-instance working cache; snapshots are durably stored in private Supabase Storage.
+export const db = new Proxy(rawDb, {
+  get(target, property) {
+    if (property === 'prepare') return (...args) => {
+      const statement = target.prepare(...args);
+      return new Proxy(statement, {
+        get(inner, key) {
+          if (key === 'run') return (...params) => { const result = inner.run(...params); scheduleDatabaseSnapshot(); return result; };
+          const value = Reflect.get(inner, key, inner);
+          return typeof value === 'function' ? value.bind(inner) : value;
+        }
+      });
+    };
+    const value = Reflect.get(target, property, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  }
+});
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  mode TEXT NOT NULL,
+  title TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  run_id TEXT,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at);
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  executor_model TEXT NOT NULL,
+  reviewer_model TEXT,
+  duration_hours REAL,
+  iteration INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  updated_at TEXT NOT NULL,
+  ended_at TEXT,
+  expires_at TEXT,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_runs_conversation ON runs(conversation_id, created_at);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  type TEXT NOT NULL,
+  data_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
+`);
+
+const now = () => new Date().toISOString();
+export const createId = () => crypto.randomUUID();
+
+export function createConversation(mode, title = 'New workspace conversation') {
+  const id = createId();
+  const timestamp = now();
+  db.prepare('INSERT INTO conversations (id, mode, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+    .run(id, mode, title.slice(0, 120), timestamp, timestamp);
+  return db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+}
+
+export function appendMessage({ conversationId, runId = null, role, content = '', metadata = null }) {
+  const id = createId();
+  const timestamp = now();
+  db.prepare(`INSERT INTO messages (id, conversation_id, run_id, role, content, metadata_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(id, conversationId, runId, role, String(content ?? ''), metadata ? JSON.stringify(metadata) : null, timestamp);
+  db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(timestamp, conversationId);
+  return db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+}
+
+export function getMessages(conversationId, limit = 80) {
+  return db.prepare(`SELECT * FROM (
+    SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, 1 DESC LIMIT ?
+  ) ORDER BY created_at ASC, 1 ASC`).all(conversationId, limit).map((row) => ({
+    ...row,
+    metadata: row.metadata_json ? JSON.parse(row.metadata_json) : null
+  }));
+}
+
+export function createRun({ conversationId, mode, prompt, executorModel, reviewerModel = null, durationHours = null }) {
+  const id = createId();
+  const timestamp = now();
+  const expiresAt = durationHours ? new Date(Date.now() + durationHours * 60 * 60 * 1000).toISOString() : null;
+  db.prepare(`INSERT INTO runs (id, conversation_id, mode, status, prompt, executor_model, reviewer_model,
+    duration_hours, created_at, updated_at, expires_at) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)`)
+    .run(id, conversationId, mode, prompt, executorModel, reviewerModel, durationHours, timestamp, timestamp, expiresAt);
+  return db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
+}
+
+export function getRun(id) {
+  return db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
+}
+
+export function updateRun(id, fields) {
+  const allowed = ['status', 'started_at', 'updated_at', 'ended_at', 'iteration', 'error'];
+  const entries = Object.entries(fields).filter(([key]) => allowed.includes(key));
+  if (!entries.length) return getRun(id);
+  const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
+  db.prepare(`UPDATE runs SET ${assignments} WHERE id = ?`).run(...entries.map(([, value]) => value), id);
+  return getRun(id);
+}
+
+export function emitEvent(runId, type, data = {}) {
+  const result = db.prepare('INSERT INTO events (run_id, type, data_json, created_at) VALUES (?, ?, ?, ?)')
+    .run(runId, type, JSON.stringify(data), now());
+  return Number(result.lastInsert1);
+}
+
+export function listEvents(runId, after = 0, limit = 500) {
+  return db.prepare('SELECT * FROM events WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT ?')
+    .all(runId, after, limit).map((row) => ({ ...row, data: JSON.parse(row.data_json) }));
+}
+
+export function listConversations(limit = 30) {
+  return db.prepare(`SELECT c.*, (SELECT content FROM messages m WHERE m.conversation_id = c.id AND m.role = 'user'
+    ORDER BY m.created_at DESC LIMIT 1) AS last_message
+    FROM conversations c ORDER BY c.updated_at DESC LIMIT ?`).all(limit);
+}
+
+export function listRuns(limit = 30) {
+  return db.prepare('SELECT * FROM runs ORDER BY created_at DESC LIMIT ?').all(limit);
+}
+
+export function getActivePersistentRuns() {
+  return db.prepare("SELECT * FROM runs WHERE mode = 'persistent' AND status IN ('running', 'queued', 'paused')").all();
+}
+
+export function getActiveRunForConversation(conversationId) {
+  return db.prepare("SELECT * FROM runs WHERE conversation_id = ? AND mode = 'persistent' AND status IN ('running', 'paused', 'queued') ORDER BY created_at DESC LIMIT 1")
+    .get(conversationId);
+}
+
+export function getRunEventsAfter(runId, after = 0) {
+  return listEvents(runId, after, 1000);
+}
+
+startDatabasePersistence(rawDb);

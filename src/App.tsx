@@ -1,0 +1,674 @@
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import {
+  Activity, ArrowDown, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight,
+  Clock3, Code2, Cpu, FileCode2, FileText, Folder, FolderOpen, Gauge, LoaderCircle,
+  LockKeyhole, Menu, MessageSquare,
+  MoreHorizontal, Pause, Play, Plus, RefreshCw, Send, Settings2, ShieldCheck, Sparkles,
+  Square, Terminal, Wrench, X, Zap
+} from 'lucide-react';
+
+type Mode = 'chat' | 'agent' | 'persistent';
+type View = 'workspace' | 'files' | 'activity';
+type RunStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+type Model = { id: string; owned_by?: string | null };
+type Message = { id: string; role: string; content: string; metadata?: Record<string, unknown> | null; created_at: string };
+type Run = {
+  id: string; conversation_id: string; mode: Mode; status: RunStatus; prompt: string;
+  executor_model: string; reviewer_model?: string | null; duration_hours?: number | null;
+  iteration: number; created_at: string; started_at?: string | null; expires_at?: string | null; error?: string | null;
+};
+type LiveEvent = {
+  id?: number | string; event_id?: number; type: string; created_at?: string; token?: string; model?: string; cycle?: number;
+  status?: RunStatus; name?: string; arguments?: unknown; output?: string; duration_ms?: number;
+  success?: boolean; findings?: string[]; next_instruction?: string; confidence?: number | null;
+  reason?: string; message?: string; remaining_seconds?: number; prompt?: string; [key: string]: unknown;
+};
+type TreeEntry = { name: string; path: string; type: 'directory' | 'file'; size?: number; children?: TreeEntry[] };
+type Conversation = { id: string; mode: Mode; title: string; updated_at: string; last_message?: string | null };
+type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }> };
+type StatusInfo = {
+  requiresAuth: boolean; authenticated: boolean; apiKeyReady: boolean; providerBaseUrl: string;
+  defaults: { chat: string; agent: string; persistentExecutor: string; persistentReviewer: string };
+  maxPersistentHours: number;
+};
+
+const jsonFetch = async <T,>(url: string, init: RequestInit = {}): Promise<T> => {
+  const response = await fetch(url, {
+    ...init,
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json', ...(init.headers || {}) }
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`);
+  return body as T;
+};
+
+const fmtTime = (value?: string) => value ? new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+const relativeSize = (bytes = 0) => bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+
+function LoginScreen({ onLogin }: { onLogin: (password: string) => Promise<void> }) {
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  const submit = async (event: FormEvent) => {
+    event.preventDefault(); setError(''); setLoading(true);
+    try { await onLogin(password); } catch (err) { setError(err instanceof Error ? err.message : 'Could not sign in.'); }
+    finally { setLoading(false); }
+  };
+  return (
+    <main className="auth-screen">
+      <div className="auth-card">
+        <div className="brand-mark large"><Sparkles size={23} /></div>
+        <div className="eyebrow">PRIVATE AI WORKSPACE</div>
+        <h1>Welcome back.</h1>
+        <p>Sign in to open your AgentForge workspace.</p>
+        <form onSubmit={submit} className="auth-form">
+          <label htmlFor="app-password">Workspace password</label>
+          <div className="password-field"><LockKeyhole size={17} /><input id="app-password" type="password" autoFocus value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter your password" /></div>
+          {error && <div className="inline-error">{error}</div>}
+          <button className="primary-button full" disabled={!password || loading}>{loading ? <LoaderCircle className="spin" size={17} /> : <LockKeyhole size={16} />} Sign in</button>
+        </form>
+        <div className="auth-foot"><ShieldCheck size={14} /> Your session is protected with an HTTP-only cookie.</div>
+      </div>
+    </main>
+  );
+}
+
+function FileTree({ entries, selected, onSelect, level = 0 }: { entries: TreeEntry[]; selected: string; onSelect: (entry: TreeEntry) => void; level?: number }) {
+  const [open, setOpen] = useState<Record<string, boolean>>({});
+  return <div className="file-tree">
+    {entries.map(entry => entry.type === 'directory' ? (
+      <div key={entry.path}>
+        <button className="tree-row folder-row" style={{ paddingLeft: 12 + level * 15 }} onClick={() => setOpen(current => ({ ...current, [entry.path]: !current[entry.path] }))}>
+          {open[entry.path] ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          {open[entry.path] ? <FolderOpen size={15} /> : <Folder size={15} />}
+          <span>{entry.name}</span>
+        </button>
+        {open[entry.path] && entry.children && <FileTree entries={entry.children} selected={selected} onSelect={onSelect} level={level + 1} />}
+      </div>
+    ) : (
+      <button key={entry.path} className={`tree-row ${selected === entry.path ? 'selected' : ''}`} style={{ paddingLeft: 32 + level * 15 }} onClick={() => onSelect(entry)}>
+        {entry.name.match(/\.(tsx?|jsx?|json|css|html|md|yml|yaml|py|sh)$/) ? <FileCode2 size={14} /> : <FileText size={14} />}
+        <span>{entry.name}</span><small>{relativeSize(entry.size)}</small>
+      </button>
+    ))}
+  </div>;
+}
+
+function App() {
+  const [status, setStatus] = useState<StatusInfo | null>(null);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [models, setModels] = useState<Model[]>([]);
+  const [mode, setMode] = useState<Mode>('agent');
+  const [view, setView] = useState<View>('workspace');
+  const [conversationId, setConversationId] = useState<string | null>(() => localStorage.getItem('agentforge:conversation'));
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [runs, setRuns] = useState<Run[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [currentRun, setCurrentRun] = useState<Run | null>(null);
+  const [events, setEvents] = useState<LiveEvent[]>([]);
+  const [streamingText, setStreamingText] = useState('');
+  const [prompt, setPrompt] = useState('');
+  const [durationHours, setDurationHours] = useState(3);
+  const [chatModel, setChatModel] = useState('glm-5.3-flash');
+  const [agentModel, setAgentModel] = useState('deepseek-v4-flash');
+  const [executorModel, setExecutorModel] = useState('deepseek-v4-flash');
+  const [reviewerModel, setReviewerModel] = useState('glm-5.3-flash');
+  const [tree, setTree] = useState<TreeEntry[]>([]);
+  const [selectedFile, setSelectedFile] = useState('');
+  const [fileContent, setFileContent] = useState('');
+  const [fileLoading, setFileLoading] = useState(false);
+  const [runnerState, setRunnerState] = useState<'checking' | 'online' | 'offline'>('checking');
+  const [error, setError] = useState('');
+  const [mobileNav, setMobileNav] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
+  const [showModels, setShowModels] = useState(false);
+  const [showMobileInspector, setShowMobileInspector] = useState(false);
+  const streamRef = useRef<EventSource | null>(null);
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const loadedRunRef = useRef<string | null>(null);
+  const freshRunRef = useRef<string | null>(null);
+
+  const availableModels = useMemo(() => models.length ? models : [
+    { id: 'glm-5.3-flash' }, { id: 'deepseek-v4-flash' }
+  ], [models]);
+
+  const refreshStatus = useCallback(async () => {
+    const result = await jsonFetch<StatusInfo>('/api/status');
+    setStatus(result);
+    setChatModel(current => current || result.defaults.chat);
+    setAgentModel(current => current || result.defaults.agent);
+    setExecutorModel(current => result.defaults.persistentExecutor || current);
+    setReviewerModel(current => result.defaults.persistentReviewer || current);
+    return result;
+  }, []);
+
+  const loadModels = useCallback(async () => {
+    try {
+      const result = await jsonFetch<{ models: Model[] }>('/api/models');
+      setModels(result.models);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not retrieve models.');
+    }
+  }, []);
+
+  const loadMessages = useCallback(async (id: string) => {
+    const result = await jsonFetch<{ messages: Message[] }>(`/api/conversations/${id}/messages`);
+    setMessages(result.messages.filter(message => (message.role === 'user' || message.role === 'assistant') && message.content.trim().length > 0));
+  }, []);
+
+  const loadRuns = useCallback(async () => {
+    const result = await jsonFetch<{ runs: Run[] }>('/api/runs');
+    setRuns(result.runs);
+    return result.runs;
+  }, []);
+
+  const loadConversations = useCallback(async () => {
+    const result = await jsonFetch<{ conversations: Conversation[] }>('/api/conversations');
+    setConversations(result.conversations);
+  }, []);
+
+  const loadTree = useCallback(async () => {
+    try {
+      const result = await jsonFetch<{ entries: TreeEntry[] }>('/api/workspace/tree');
+      setTree(result.entries || []);
+      setRunnerState('online');
+    } catch {
+      setRunnerState('offline');
+    }
+  }, []);
+
+  useEffect(() => {
+    const handleInstall = (event: Event) => {
+      const installEvent = event as unknown as InstallPromptEvent;
+      if (typeof installEvent.prompt !== 'function') return;
+      event.preventDefault();
+      setInstallPrompt(installEvent);
+    };
+    window.addEventListener('beforeinstallprompt', handleInstall);
+    return () => window.removeEventListener('beforeinstallprompt', handleInstall);
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const currentStatus = await refreshStatus();
+        if (!currentStatus.requiresAuth || currentStatus.authenticated) setAuthenticated(true);
+        setAuthChecked(true);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not connect to backend.');
+        setAuthChecked(true);
+      }
+    })();
+  }, [refreshStatus]);
+
+  useEffect(() => {
+    if (!authenticated) return;
+    if (status?.apiKeyReady) loadModels();
+    loadRuns(); loadConversations(); loadTree();
+  }, [authenticated, status?.apiKeyReady, loadModels, loadRuns, loadConversations, loadTree]);
+
+  useEffect(() => {
+    if (!conversationId || !authenticated) return;
+    localStorage.setItem('agentforge:conversation', conversationId);
+    loadMessages(conversationId).catch(() => setMessages([]));
+  }, [conversationId, authenticated, loadMessages]);
+
+  useEffect(() => {
+    if (!authenticated || currentRun || !runs.length) return;
+    const savedId = localStorage.getItem('agentforge:lastRun');
+    const candidate = savedId ? runs.find(run => run.id === savedId) : null;
+    if (candidate) {
+      setCurrentRun(candidate);
+      setConversationId(candidate.conversation_id);
+      setMode(candidate.mode);
+    }
+  }, [authenticated, currentRun, runs]);
+
+  useEffect(() => {
+    if (!currentRun || !authenticated) return;
+    if (loadedRunRef.current === currentRun.id) return;
+    loadedRunRef.current = currentRun.id;
+    streamRef.current?.close();
+    setEvents([]); setStreamingText('');
+    let cancelled = false;
+    let stream: EventSource | null = null;
+    const isFreshRun = freshRunRef.current === currentRun.id;
+    freshRunRef.current = null;
+
+    const connect = async () => {
+      let after = 0;
+      if (!isFreshRun) {
+        try {
+          const history = await jsonFetch<{ events: LiveEvent[]; lastEventId: number }>(`/api/runs/${currentRun.id}/events/history`);
+          if (cancelled) return;
+          setEvents(history.events);
+          after = history.lastEventId;
+          const latestStatus = [...history.events].reverse().find(event => event.type === 'status' && event.status)?.status;
+          if (latestStatus) setCurrentRun(old => old ? { ...old, status: latestStatus as RunStatus } : old);
+          if (latestStatus && ['completed', 'failed', 'cancelled'].includes(latestStatus)) {
+            loadMessages(currentRun.conversation_id).catch(() => undefined);
+            return;
+          }
+        } catch (err) {
+          if (cancelled) return;
+          setError(err instanceof Error ? err.message : 'Could not load run history.');
+        }
+      }
+      if (cancelled) return;
+      stream = new EventSource(`/api/runs/${currentRun.id}/events?after=${after}`);
+      streamRef.current = stream;
+      stream.onmessage = (message) => {
+        const event = JSON.parse(message.data) as LiveEvent;
+        setEvents(old => [...old.slice(-399), event]);
+        if (event.type === 'token' && typeof event.token === 'string') setStreamingText(old => old + event.token);
+        if (event.type === 'round' && typeof event.iteration === 'number') setCurrentRun(old => old ? { ...old, iteration: event.iteration as number } : old);
+        if (event.type === 'status' && event.status) {
+          setCurrentRun(old => old ? { ...old, status: event.status as RunStatus } : old);
+          if (['completed', 'failed', 'cancelled'].includes(event.status)) {
+            stream?.close();
+            loadMessages(currentRun.conversation_id).catch(() => undefined);
+            loadRuns().catch(() => undefined);
+            loadConversations().catch(() => undefined);
+            loadTree().catch(() => undefined);
+            setStreamingText('');
+          }
+        }
+        if (event.type === 'assistant_message') {
+          loadMessages(currentRun.conversation_id).catch(() => undefined);
+          setStreamingText('');
+        }
+        if (event.type === 'complete') {
+          loadMessages(currentRun.conversation_id).catch(() => undefined);
+          setStreamingText('');
+        }
+        if (event.type === 'error') setError(String(event.message || 'Run failed.'));
+      };
+      stream.onerror = () => { /* EventSource reconnects and resumes from Last-Event-ID. */ };
+    };
+    void connect();
+    return () => { cancelled = true; stream?.close(); };
+  }, [currentRun?.id, authenticated, loadMessages, loadRuns, loadConversations, loadTree]);
+
+  useEffect(() => {
+    if (!authenticated || !currentRun || !conversationId || ['completed', 'failed', 'cancelled'].includes(currentRun.status)) return;
+    let cancelled = false;
+    const refreshLatest = async () => {
+      try {
+        const [history, runResult] = await Promise.all([
+          jsonFetch<{ events: LiveEvent[] }>('/api/runs/' + currentRun.id + '/events/history'),
+          jsonFetch<{ run: Run }>('/api/runs/' + currentRun.id)
+        ]);
+        if (cancelled) return;
+        setEvents(old => {
+          const merged = new Map<string, LiveEvent>();
+          for (const event of [...old, ...history.events]) {
+            if (event.event_id !== undefined) merged.set(String(event.event_id), event);
+          }
+          return [...merged.values()].sort((a, b) => Number(a.id) - Number(b.id)).slice(-400);
+        });
+        setCurrentRun(runResult.run);
+        await loadMessages(conversationId);
+      } catch {
+        // The live event stream remains the primary update path; retry on the next poll.
+      }
+    };
+    const timer = window.setInterval(refreshLatest, 2500);
+    void refreshLatest();
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [authenticated, currentRun?.id, currentRun?.status, conversationId, loadMessages]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages, streamingText, events.length]);
+
+  const login = async (password: string) => {
+    await jsonFetch('/api/auth/login', { method: 'POST', body: JSON.stringify({ password }) });
+    loadedRunRef.current = null;
+    setAuthenticated(true);
+    await refreshStatus();
+  };
+
+  const logout = async () => {
+    await jsonFetch('/api/auth/logout', { method: 'POST' });
+    loadedRunRef.current = null;
+    setAuthenticated(false);
+  };
+
+  const startRun = async (event?: FormEvent) => {
+    event?.preventDefault();
+    const value = prompt.trim();
+    if (!value || !status?.apiKeyReady) return;
+    setError(''); setPrompt(''); setStreamingText('');
+    try {
+      const body: Record<string, unknown> = { mode, prompt: value, conversationId };
+      if (mode === 'chat') body.model = chatModel;
+      if (mode === 'agent') body.model = agentModel;
+      if (mode === 'persistent') {
+        body.executorModel = executorModel; body.reviewerModel = reviewerModel; body.durationHours = durationHours;
+      }
+      const result = await jsonFetch<{ runId: string; conversationId: string; run: Run }>('/api/runs', { method: 'POST', body: JSON.stringify(body) });
+      setConversationId(result.conversationId);
+      freshRunRef.current = result.run.id;
+      setCurrentRun(result.run);
+      setRuns(old => [result.run, ...old.filter(run => run.id !== result.run.id)]);
+      loadConversations().catch(() => undefined);
+      localStorage.setItem('agentforge:lastRun', result.run.id);
+      loadedRunRef.current = null;
+      await loadMessages(result.conversationId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start a run.');
+      setPrompt(value);
+    }
+  };
+
+  const sendFollowUp = async (event?: FormEvent) => {
+    event?.preventDefault();
+    const value = prompt.trim();
+    if (!value || !conversationId) return;
+    setError(''); setPrompt('');
+    try {
+      if (mode === 'persistent' && currentRun?.mode === 'persistent' && ['running', 'paused', 'queued'].includes(currentRun.status)) {
+        await jsonFetch(`/api/conversations/${conversationId}/follow-up`, { method: 'POST', body: JSON.stringify({ prompt: value }) });
+        setMessages(old => [...old, { id: crypto.randomUUID(), role: 'user', content: value, created_at: new Date().toISOString() }]);
+        loadConversations().catch(() => undefined);
+      } else {
+        const body: Record<string, unknown> = { mode, prompt: value, conversationId };
+        if (mode === 'chat') body.model = chatModel;
+        if (mode === 'agent') body.model = agentModel;
+        if (mode === 'persistent') { body.executorModel = executorModel; body.reviewerModel = reviewerModel; body.durationHours = durationHours; }
+        const result = await jsonFetch<{ runId: string; run: Run }>('/api/runs', { method: 'POST', body: JSON.stringify(body) });
+        freshRunRef.current = result.run.id;
+        setCurrentRun(result.run); loadConversations().catch(() => undefined); localStorage.setItem('agentforge:lastRun', result.run.id); loadedRunRef.current = null; await loadMessages(conversationId);
+      }
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not send follow-up.'); setPrompt(value); }
+  };
+
+  const handleSubmit = (event: FormEvent) => {
+    if (currentRun?.mode === 'persistent' && mode === 'persistent' && ['running', 'paused', 'queued'].includes(currentRun.status)) sendFollowUp(event);
+    else startRun(event);
+  };
+
+  const control = async (action: 'pause' | 'resume' | 'stop') => {
+    if (!currentRun) return;
+    try {
+      const result = await jsonFetch<{ run: Run }>(`/api/runs/${currentRun.id}/action`, { method: 'POST', body: JSON.stringify({ action }) });
+      setCurrentRun(result.run);
+    } catch (err) { setError(err instanceof Error ? err.message : 'Run control failed.'); }
+  };
+
+  const openFile = async (entry: TreeEntry) => {
+    setSelectedFile(entry.path); setFileLoading(true);
+    try {
+      const result = await jsonFetch<{ content: string }>(`/api/workspace/file?path=${encodeURIComponent(entry.path)}`);
+      setFileContent(result.content); setView('files');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not open file.'); }
+    finally { setFileLoading(false); }
+  };
+
+  const installApp = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt(); setInstallPrompt(null);
+  };
+
+  const openConversation = (conversation: Conversation) => {
+    freshRunRef.current = null;
+    setConversationId(conversation.id); setMode(conversation.mode); setView('workspace'); setMobileNav(false);
+    const lastRun = runs.find(run => run.conversation_id === conversation.id) || null;
+    if (lastRun?.id !== currentRun?.id) { setStreamingText(''); setEvents([]); setCurrentRun(lastRun); }
+    if (lastRun) localStorage.setItem('agentforge:lastRun', lastRun.id);
+  };
+
+  const newConversation = () => {
+    streamRef.current?.close(); streamRef.current = null; loadedRunRef.current = null;
+    setConversationId(null); setCurrentRun(null); setMessages([]); setEvents([]); setStreamingText(''); setPrompt(''); setView('workspace');
+    localStorage.removeItem('agentforge:conversation'); localStorage.removeItem('agentforge:lastRun');
+  };
+
+  const switchMode = (nextMode: Mode) => {
+    if (mode === nextMode) { setView('workspace'); setMobileNav(false); return; }
+    streamRef.current?.close();
+    streamRef.current = null;
+    loadedRunRef.current = null;
+    freshRunRef.current = null;
+    setConversationId(null);
+    setCurrentRun(null);
+    setMessages([]);
+    setEvents([]);
+    setStreamingText('');
+    setPrompt('');
+    setError('');
+    setMode(nextMode);
+    setView('workspace');
+    setMobileNav(false);
+    localStorage.removeItem('agentforge:conversation');
+    localStorage.removeItem('agentforge:lastRun');
+  };
+
+  const onPromptKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); handleSubmit(event as unknown as FormEvent); }
+  };
+
+  if (!authChecked) return <div className="boot-screen"><div className="brand-mark"><Sparkles /></div><LoaderCircle className="spin" size={20} /></div>;
+  if (status?.requiresAuth && !authenticated) return <LoginScreen onLogin={login} />;
+
+  const currentModel = mode === 'chat' ? chatModel : mode === 'persistent' ? executorModel : agentModel;
+  const runLive = currentRun && ['queued', 'running', 'paused'].includes(currentRun.status);
+  const latestReview = [...events].reverse().find(event => event.type === 'review');
+  const toolEvents = events.filter(event => event.type === 'tool_start' || event.type === 'tool_end');
+  const toolCallPairs = toolEvents.reduce<Array<{ event: LiveEvent; paired?: LiveEvent }>>((items, event) => {
+    if (event.type === 'tool_start') items.push({ event });
+    else if (event.type === 'tool_end') {
+      const pending = [...items].reverse().find(item => !item.paired && item.event.id === event.id);
+      if (pending) pending.paired = event;
+    }
+    return items;
+  }, []);
+
+  const chatTimeline = [
+    ...messages.filter(message => message.role !== 'tool').map(message => ({
+      kind: 'message' as const,
+      timestamp: message.created_at,
+      message
+    })),
+    ...toolCallPairs.map(({ event, paired }, index) => ({
+      kind: 'tool' as const,
+      timestamp: event.created_at || '',
+      key: String(event.id ?? index),
+      event,
+      paired,
+      streamedOutput: events.filter(candidate => candidate.type === 'tool_output' && candidate.id === event.id)
+        .map(candidate => (candidate.stream === 'stderr' ? '[stderr] ' : '') + (candidate.text || '')).join('')
+    }))
+  ].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+
+
+
+  return (
+    <div className="app-shell">
+      <aside className={`sidebar ${mobileNav ? 'mobile-open' : ''}`}>
+        <div className="sidebar-top">
+          <div className="brand-row"><div className="brand-mark"><Sparkles size={19} /></div><div><strong>AgentForge</strong><small>AI workspace</small></div><button className="icon-button mobile-close" onClick={() => setMobileNav(false)}><X size={17} /></button></div>
+          <button className="new-workspace" onClick={newConversation}><Plus size={16} /> New workspace</button>
+          <div className="nav-caption">WORKSPACE</div>
+          <button className={`nav-item ${view === 'workspace' && mode === 'chat' ? 'active' : ''}`} onClick={() => switchMode('chat')}><MessageSquare size={17} /> Chat mode</button>
+          <button className={`nav-item ${view === 'workspace' && mode === 'agent' ? 'active' : ''}`} onClick={() => switchMode('agent')}><Bot size={17} /> Agent mode <span className="nav-pill">Tools</span></button>
+          <button className={`nav-item ${view === 'workspace' && mode === 'persistent' ? 'active' : ''}`} onClick={() => switchMode('persistent')}><Clock3 size={17} /> Persistent mode</button>
+          <div className="nav-caption secondary-caption">ENVIRONMENT</div>
+          <button className={`nav-item ${view === 'files' ? 'active' : ''}`} onClick={() => { setView('files'); setMobileNav(false); loadTree(); }}><Folder size={17} /> Files</button>
+          <button className={`nav-item ${view === 'activity' ? 'active' : ''}`} onClick={() => { setView('activity'); setMobileNav(false); }}><Activity size={17} /> Activity</button>
+          <div className="nav-caption recent-caption">RECENT WORKSPACES</div>
+          <div className="recent-list">{conversations.map(conversation => <button key={conversation.id} className={`recent-item ${conversationId === conversation.id ? 'active' : ''}`} onClick={() => openConversation(conversation)}><span className={`recent-mode ${conversation.mode}`}>{conversation.mode === 'chat' ? <MessageSquare size={13} /> : conversation.mode === 'agent' ? <Bot size={13} /> : <Clock3 size={13} />}</span><span className="recent-title">{conversation.title}</span></button>)}{!conversations.length && <div className="recent-empty">Your conversations will show here.</div>}</div>
+        </div>
+        <div className="sidebar-bottom">
+          <div className="workspace-health"><span className={`health-dot ${runnerState}`} /><div><strong>Runner {runnerState === 'checking' ? 'checking' : runnerState}</strong><small>Docker workspace</small></div><MoreHorizontal size={16} /></div>
+          <div className="provider-mini"><span className={`health-dot ${status?.apiKeyReady ? 'online' : 'offline'}`} /><div><strong>FreeInference</strong><small>{status?.apiKeyReady ? 'API key configured' : 'API key missing'}</small></div><a href="https://doc.freeinference.org/quickstart" target="_blank" rel="noreferrer" aria-label="FreeInference quickstart"><ArrowUpRight size={15} /></a></div>
+          <button className="profile-row" onClick={logout}><div className="avatar">AF</div><div><strong>Workspace admin</strong><small>Local instance</small></div><MoreHorizontal size={17} /></button>
+        </div>
+      </aside>
+
+      {mobileNav && <button className="mobile-scrim" onClick={() => setMobileNav(false)} aria-label="Close navigation" />}
+
+      <main className="main-area">
+        <header className="topbar">
+          <div className="topbar-left"><button className="icon-button mobile-menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumb"><span>Workspace</span><ChevronRight size={14} /><strong>{view === 'files' ? 'Files' : view === 'activity' ? 'Activity' : mode === 'chat' ? 'Chat' : mode === 'agent' ? 'Agent' : 'Persistent'}</strong></div></div>
+          <div className="topbar-right">
+            <div className={`connection-chip ${status?.apiKeyReady ? '' : 'warning'}`}><span className="health-dot" />{status?.apiKeyReady ? 'Provider connected' : 'API key needed'}</div>
+            {installPrompt && <button className="install-button" onClick={installApp}><ArrowDown size={14} /> Install app</button>}
+            <button className="icon-button mobile-inspector-toggle" onClick={() => setShowMobileInspector(open => !open)} title="Toggle live activity"><Activity size={16} /></button><button className="icon-button" onClick={() => { refreshStatus(); if (status?.apiKeyReady) loadModels(); loadTree(); }} title="Refresh workspace"><RefreshCw size={16} /></button>
+          </div>
+        </header>
+
+        {!status?.apiKeyReady && <div className="setup-banner"><div className="setup-icon"><Settings2 size={18} /></div><div><strong>Connect FreeInference to start</strong><p>Add <code>FREEINFERENCE_API_KEY</code> to the backend environment in <code>.env</code>, then restart the containers.</p></div><a href="https://freeinference.org" target="_blank" rel="noreferrer">Get an API key <ArrowUpRight size={14} /></a></div>}
+        {error && <div className="error-banner"><span>{error}</span><button onClick={() => setError('')}><X size={15} /></button></div>}
+
+        {view === 'files' ? (
+          <section className="files-layout">
+            <div className="files-sidebar">
+              <div className="panel-heading"><div><span className="eyebrow">PROJECT</span><h2>Workspace files</h2></div><button className="icon-button" onClick={loadTree}><RefreshCw size={15} /></button></div>
+              <div className="tree-root"><FolderOpen size={15} /> /workspace</div>
+              {tree.length ? <FileTree entries={tree} selected={selectedFile} onSelect={openFile} /> : <div className="empty-files">No files yet. Ask Agent mode to create something.</div>}
+            </div>
+            <div className="file-preview">
+              {selectedFile ? <><div className="file-toolbar"><div><FileCode2 size={15} /><strong>{selectedFile}</strong></div><span>{fileLoading ? 'Loading…' : 'Read-only preview'}</span></div><pre>{fileContent}</pre></> : <div className="file-empty-state"><div className="empty-icon"><Code2 size={24} /></div><h3>Choose a file</h3><p>Select a file in the workspace tree to inspect its contents.</p></div>}
+            </div>
+          </section>
+        ) : view === 'activity' ? (
+          <section className="activity-page">
+            <div className="page-title-row"><div><div className="eyebrow">OBSERVABILITY</div><h1>Activity</h1><p>Recent agent runs and tool execution history.</p></div><button className="secondary-button" onClick={loadRuns}><RefreshCw size={15} /> Refresh</button></div>
+            <div className="runs-table">
+              <div className="runs-head"><span>Run</span><span>Mode</span><span>Model</span><span>Status</span><span>Started</span></div>
+              {runs.map(run => <button key={run.id} className="run-row" onClick={() => { setCurrentRun(run); setConversationId(run.conversation_id); setMode(run.mode); setView('workspace'); loadedRunRef.current = null; }}><span><strong>{run.prompt.slice(0, 58) || 'Untitled run'}</strong><small>{run.id.slice(0, 8)}</small></span><span className="capitalize">{run.mode}</span><span className="mono">{run.executor_model}</span><span><StatusPill status={run.status} /></span><span>{fmtTime(run.created_at)}</span></button>)}
+              {!runs.length && <div className="empty-state"><Activity size={25} /><h3>No activity yet</h3><p>Your agent runs will appear here.</p></div>}
+            </div>
+          </section>
+        ) : (
+          <div className="workspace-layout">
+            <section className="conversation-column">
+              <div className="conversation-header">
+                <div className="mode-switcher">
+                  <button className={mode === 'chat' ? 'selected' : ''} onClick={() => switchMode('chat')}><MessageSquare size={15} /> Chat</button>
+                  <button className={mode === 'agent' ? 'selected' : ''} onClick={() => switchMode('agent')}><Bot size={15} /> Agent</button>
+                  <button className={mode === 'persistent' ? 'selected' : ''} onClick={() => switchMode('persistent')}><Clock3 size={15} /> Persistent</button>
+                </div>
+                <div className="conversation-actions"><button className="icon-button" title="New conversation" onClick={newConversation}><Plus size={17} /></button><button className="icon-button" title="Model settings" onClick={() => setShowModels(show => !show)}><Settings2 size={17} /></button></div>
+              </div>
+
+              {showModels && <div className="model-settings">
+                <div className="model-settings-title"><div><strong>Model configuration</strong><small>Models are validated against your FreeInference API key.</small></div><button className="icon-button" onClick={() => setShowModels(false)}><X size={16} /></button></div>
+                {mode === 'chat' && <ModelSelect label="Chat model" value={chatModel} onChange={setChatModel} models={availableModels} />}
+                {mode === 'agent' && <ModelSelect label="Agent model" value={agentModel} onChange={setAgentModel} models={availableModels} />}
+                {mode === 'persistent' && <><ModelSelect label="Executor model" value={executorModel} onChange={setExecutorModel} models={availableModels} /><ModelSelect label="Supervisor model" value={reviewerModel} onChange={setReviewerModel} models={availableModels} /></>}
+              </div>}
+
+              <div className="conversation-scroll">
+                {messages.length === 0 && !streamingText ? (
+                  <div className="welcome-state">
+                    <div className="welcome-orbit"><div className="brand-mark hero"><Sparkles size={25} /></div><span className="orbit-dot dot-a" /><span className="orbit-dot dot-b" /></div>
+                    <div className="eyebrow">AGENTFORGE WORKSPACE</div>
+                    <h1>{mode === 'chat' ? 'Think through it.' : mode === 'agent' ? 'Build something real.' : 'Keep making progress.'}</h1>
+                    <p>{mode === 'chat' ? 'A direct conversation with your selected model, without tools.' : mode === 'agent' ? 'Give the agent a task. It can inspect files, use a full shell, write code, run tests and iterate.' : 'Two models work together: one executes, the other reviews progress and directs what to do next.'}</p>
+                    <div className="suggestion-grid">
+                      {(mode === 'chat' ? [
+                        ['Explain a concept', 'Explain how an event-driven architecture works.'],
+                        ['Plan a project', 'Help me break a new software project into milestones.'],
+                        ['Review an idea', 'Critically review this product idea and find the risks.']
+                      ] : mode === 'agent' ? [
+                        ['Create a web app', 'Inspect the workspace, then build a clean responsive web app with a working backend.'],
+                        ['Fix a project', 'Inspect the existing codebase, find bugs, fix them and run the tests.'],
+                        ['Build and verify', 'Create a small Node.js API, write tests and verify it runs.']
+                      ] : [
+                        ['Ship a full project', 'Build a production-ready project in this workspace, test it and document how to run it.'],
+                        ['Audit and improve', 'Audit the existing project for missing features, bugs, weak tests and UX gaps. Fix the highest-priority issues.'],
+                        ['Research and implement', 'Research the problem using available tools, implement a practical solution and validate it.']
+                      ]).map(([title, value]) => <button key={title} className="suggestion-card" onClick={() => { setPrompt(value); promptRef.current?.focus(); }}><span>{title}</span><ArrowUpRight size={15} /><small>{value}</small></button>)}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="message-list">
+                    {chatTimeline.map(item => item.kind === 'message'
+                      ? <MessageBubble key={item.message.id} message={item.message} />
+                      : <ToolEvent key={item.key} event={item.event} paired={item.paired} streamedOutput={item.streamedOutput} />)}
+                    {streamingText && <div className="message assistant-message"><div className="message-avatar"><Sparkles size={15} /></div><div className="message-content"><div className="message-meta"><strong>AgentForge</strong><span className="live-label"><i /> Generating</span></div><div className="message-text">{streamingText}<span className="cursor-block" /></div></div></div>}
+                    {runLive && !streamingText && <div className="thinking-row"><div className="thinking-dots"><i /><i /><i /></div><span>{currentRun.status === 'paused' ? 'Persistent run paused' : currentRun.mode === 'persistent' ? 'Working through the next cycle…' : 'Thinking…'}</span></div>}
+                    <div ref={bottomRef} />
+                  </div>
+                )}
+              </div>
+
+              <div className="composer-wrap">
+                {mode === 'persistent' && <div className="persistent-options">
+                  <div className="duration-control"><Clock3 size={15} /><span>Run for</span><select value={durationHours} onChange={e => setDurationHours(Number(e.target.value))} disabled={Boolean(runLive)}>{Array.from({ length: status?.maxPersistentHours ?? 24 }, (_, index) => index + 1).map(hours => <option value={hours} key={hours}>{hours} {hours === 1 ? 'hour' : 'hours'}</option>)}</select></div>
+                  <div className="dual-model-hint"><span className="model-dot blue" /> DeepSeek executes <span className="middle-dot">·</span> <span className="model-dot green" /> GLM reviews</div>
+                </div>}
+                {currentRun && currentRun.mode === 'persistent' && runLive && <div className="active-run-strip"><div className="live-indicator"><i /> PERSISTENT RUN ACTIVE</div><span>Cycle {currentRun.iteration || 1}</span><div className="strip-spacer" />{currentRun.status === 'paused' ? <button onClick={() => control('resume')}><Play size={13} /> Resume</button> : <button onClick={() => control('pause')}><Pause size={13} /> Pause</button>}<button className="stop-control" onClick={() => control('stop')}><Square size={12} /> Stop</button></div>}
+                {currentRun && currentRun.mode !== 'persistent' && runLive && <div className="active-run-strip"><div className="live-indicator"><i /> RUN IN PROGRESS</div><span>{currentRun.executor_model}</span><div className="strip-spacer" /><button className="stop-control" onClick={() => control('stop')}><Square size={12} /> Stop</button></div>}
+                <form className="composer" onSubmit={handleSubmit}>
+                  <textarea ref={promptRef} rows={2} value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={onPromptKeyDown} placeholder={mode === 'chat' ? 'Ask anything…' : mode === 'agent' ? 'Describe what you want the agent to build or do…' : runLive ? 'Send a follow-up instruction to the persistent agent…' : 'Set a goal for the persistent agent…'} disabled={!status?.apiKeyReady} />
+                  <div className="composer-footer"><div className="composer-meta"><span className="model-tag"><Cpu size={13} /> {currentModel}</span>{mode === 'agent' && <span><Wrench size={12} /> Tools enabled</span>}{mode === 'persistent' && <span><Gauge size={12} /> Two-model loop</span>}</div><div className="composer-actions"><span className="keyboard-hint">↵ to send · Shift + ↵ for new line</span><button className="send-button" disabled={!prompt.trim() || !status?.apiKeyReady}><Send size={15} /></button></div></div>
+                </form>
+                <div className="composer-disclaimer">{mode === 'chat' ? 'Chat mode does not access your workspace or execute tools.' : 'Shell commands execute inside the isolated Docker runner, not on your host machine.'} FreeInference may log prompts and responses for research; do not submit secrets. <a href="https://doc.freeinference.org/models" target="_blank" rel="noreferrer">Model info <ArrowUpRight size={11} /></a></div>
+              </div>
+            </section>
+
+            <aside className={`inspector-panel ${showMobileInspector ? 'mobile-inspector-open' : ''}`}>
+              <div className="inspector-top"><div><span className="eyebrow">RUN INSPECTOR</span><h2>Live activity</h2></div><div className="inspector-head-actions"><span className={`inspector-status ${runLive ? 'running' : ''}`}>{runLive ? currentRun?.status : 'idle'}</span><button className="icon-button mobile-inspector-close" onClick={() => setShowMobileInspector(false)}><X size={16} /></button></div></div>
+              {currentRun ? <>
+                <div className="run-summary"><div className="run-summary-icon"><Zap size={17} /></div><div><strong>{currentRun.mode === 'persistent' ? 'Persistent task' : currentRun.mode === 'chat' ? 'Chat session' : 'Agent run'}</strong><small>{currentRun.executor_model}</small></div></div>
+                {currentRun.mode === 'persistent' && <div className="dual-model-card"><div className="dual-model-row"><span className="model-dot blue" /><div><strong>Executor</strong><small>{currentRun.executor_model}</small></div><span className="model-role">DOER</span></div><div className="dual-model-row"><span className="model-dot green" /><div><strong>Supervisor</strong><small>{currentRun.reviewer_model || reviewerModel}</small></div><span className="model-role">REVIEWER</span></div><div className="cycle-progress"><div><span>Review cycles</span><strong>{currentRun.iteration}</strong></div><small>Target: {currentRun.duration_hours || durationHours}h · Max 24h</small></div></div>}
+                <div className="inspector-section">
+                  <div className="section-title"><span>SUPERVISOR REVIEW</span><span className="model-mini green">GLM</span></div>
+                  {latestReview ? (
+                    <div className="review-card">
+                      {(latestReview.findings || []).map((finding, i) => (
+                        <div className="finding" key={i}><CheckCircle2 size={13} />{finding}</div>
+                      ))}
+                      {latestReview.next_instruction && (
+                        <div className="next-instruction"><span>NEXT DIRECTIVE</span>{latestReview.next_instruction}</div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="inspector-empty"><Sparkles size={16} /><span>The reviewer will inspect progress after each execution cycle.</span></div>
+                  )}
+                </div>
+                <div className="inspector-section"><div className="section-title"><span>RUN DETAILS</span></div><div className="detail-list"><div><span>Run ID</span><code>{currentRun.id.slice(0, 8)}</code></div><div><span>Started</span><strong>{fmtTime(currentRun.started_at || currentRun.created_at)}</strong></div><div><span>Deadline</span><strong>{currentRun.expires_at ? new Date(currentRun.expires_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '—'}</strong></div><div><span>Mode</span><strong className="capitalize">{currentRun.mode}</strong></div></div></div>
+              </> : <div className="inspector-zero"><div className="empty-icon"><Activity size={22} /></div><strong>Nothing running</strong><p>Start a chat or agent task to see live execution details.</p></div>}
+              <div className="inspector-footer"><ShieldCheck size={14} /><span>Provider key stays on the backend. Runner is isolated from the web service.</span></div>
+            </aside>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function ModelSelect({ label, value, onChange, models }: { label: string; value: string; onChange: (value: string) => void; models: Model[] }) {
+  return <label className="model-select"><span>{label}</span><select value={value} onChange={e => onChange(e.target.value)}>{models.map(model => <option key={model.id} value={model.id}>{model.id}</option>)}</select></label>;
+}
+
+function StatusPill({ status }: { status: RunStatus }) {
+  return <span className={`status-pill ${status}`}><i />{status}</span>;
+}
+
+function ToolEvent({ event, paired, streamedOutput }: { event: LiveEvent; paired?: LiveEvent; streamedOutput?: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const args = typeof event.arguments === 'string' ? event.arguments : JSON.stringify(event.arguments ?? {}, null, 2);
+  return <div className={`tool-event ${paired ? (paired.success ? 'success' : 'failure') : 'pending'}`}>
+    <button className="tool-event-head" onClick={() => setExpanded(open => !open)}><span className="tool-event-icon"><Terminal size={13} /></span><span className="tool-event-name">{event.name}</span>{paired ? paired.success ? <Check size={13} /> : <X size={13} /> : <LoaderCircle className="spin" size={13} />}<ChevronDown size={13} className={expanded ? 'rotate' : ''} /></button>
+    {expanded && <div className="tool-event-body"><span>JSON ARGUMENTS</span><pre>{args}</pre>{streamedOutput && <><span>LIVE OUTPUT</span><pre>{streamedOutput}</pre></>}{paired?.output && <><span>RESULT {paired.duration_ms ? `· ${paired.duration_ms} ms` : ''}</span><pre>{(() => { try { const result = JSON.parse(paired.output); return typeof result.exit_code === 'number' ? `Exit code: ${result.exit_code}${result.timed_out ? ' · timed out' : ''}${result.signal ? ` · signal ${result.signal}` : ''}` : paired.output; } catch { return paired.output; } })()}</pre></>}</div>}
+  </div>;
+}
+
+function MessageBubble({ message }: { message: Message }) {
+  const isUser = message.role === 'user';
+  return <div className={`message ${isUser ? 'user-message' : 'assistant-message'}`}>
+    <div className={`message-avatar ${isUser ? 'user-avatar' : ''}`}>{isUser ? 'You' : <Sparkles size={15} />}</div>
+    <div className="message-content"><div className="message-meta"><strong>{isUser ? 'You' : 'AgentForge'}</strong><span>{fmtTime(message.created_at)}</span></div><div className="message-text"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div></div>
+  </div>;
+}
+
+export default App;

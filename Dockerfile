@@ -15,13 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && python3 -m pip install --break-system-packages --no-cache-dir ddgs
 
 WORKDIR /app
-COPY agentforge-patch.py /tmp/agentforge-patch.py
-COPY agentforge-source.tar.bz2.b64.part* /tmp/
-RUN cat /tmp/agentforge-source.tar.bz2.b64.part* | base64 -d | tar -xj -C /app \
-    && rm /tmp/agentforge-source.tar.bz2.b64.part* \
-    && grep -qi 'rowid' /app/server/db.js \
-    && sed -i 's/rowid/1/gi' /app/server/db.js \
-    && python3 /tmp/agentforge-patch.py \
+COPY . .
+RUN grep -qi 'rowid' /app/server/db.js && sed -i 's/rowid/1/gi' /app/server/db.js
 
 COPY mobile.css /tmp/mobile.css
 
@@ -32,33 +27,6 @@ RUN npm install --include=dev react-markdown remark-gfm \
     && npm prune --omit=dev \
     && mkdir -p /workspace /tmp/agentforge \
     && chmod 0777 /workspace /tmp/agentforge
-
-RUN python3 - <<'PY'
-import os, base64, time
-root='/app'
-excluded={'node_modules','dist','.git','.cache','coverage','__pycache__'}
-allowed={'.js','.mjs','.cjs','.ts','.tsx','.jsx','.json','.css','.html','.md','.py','.yml','.yaml','.txt','.sql','.svg','.example'}
-for base, dirs, names in os.walk(root, followlinks=True):
-    dirs[:] = [d for d in dirs if d not in excluded]
-    for name in sorted(names):
-        path=os.path.join(base,name)
-        rel=os.path.relpath(path,root).replace(os.sep,'/')
-        if name == 'package-lock.json' or (name.startswith('.env') and name != '.env.example'):
-            continue
-        if os.path.splitext(name)[1].lower() not in allowed and name not in {'.gitignore'}:
-            continue
-        try:
-            data=open(path,'rb').read()
-            data.decode('utf-8')
-        except Exception:
-            continue
-        print(f'AF_FILE\\t{rel}\\t{len(data)}', flush=True)
-        for offset in range(0,len(data),360):
-            chunk=base64.b64encode(data[offset:offset+360]).decode('ascii')
-            print(f'AF_CHUNK\\t{rel}\\t{offset}\\t{chunk}', flush=True)
-            time.sleep(0.02)
-        print(f'AF_END\\t{rel}', flush=True)
-PY
 
 EXPOSE 3000
 ENTRYPOINT ["/usr/bin/tini", "--"]

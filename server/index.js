@@ -1,0 +1,271 @@
+import 'dotenv/config';
+import express from 'express';
+import cookieParser from 'cookie-parser';
+import jwt from 'jsonwebtoken';
+import rateLimit from 'express-rate-limit';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  db, createConversation, appendMessage, getMessages, createRun, getRun,
+  listConversations, listRuns, emitEvent, getActiveRunForConversation,
+  getActivePersistentRuns
+} from './db.js';
+import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults } from './agent.js';
+import { restoreWorkspaceSnapshot, startWorkspacePersistence } from './persistence.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const rootDir = path.resolve(__dirname, '..');
+const app = express();
+const port = Number(process.env.PORT || 3000);
+const appPassword = process.env.APP_PASSWORD || '';
+const sessionSecret = process.env.SESSION_SECRET || crypto.randomBytes(48).toString('hex');
+const configuredMaxHours = Number(process.env.PERSISTENT_MAX_HOURS ?? 24);
+const maxHours = Number.isFinite(configuredMaxHours) ? Math.max(1, Math.min(24, Math.floor(configuredMaxHours))) : 24;
+const runnerUrl = (process.env.RUNNER_URL || 'http://127.0.0.1:3020').replace(/\/$/, '');
+const runnerToken = process.env.RUNNER_TOKEN || 'development-runner-token';
+
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '2mb' }));
+app.use(cookieParser());
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: 'draft-8', legacyHeaders: false });
+
+function issueSession(res, req) {
+  const token = jwt.sign({ sub: 'agentforge-workspace' }, sessionSecret, { expiresIn: '7d' });
+  res.cookie('agentforge_session', token, {
+    httpOnly: true,
+    secure: req.secure || req.get('x-forwarded-proto') === 'https',
+    sameSite: 'strict',
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  });
+}
+
+function requireAuth(req, res, next) {
+  if (!appPassword) return next();
+  const token = req.cookies?.agentforge_session;
+  if (!token) return res.status(401).json({ error: 'Authentication required.', auth_required: true });
+  try {
+    jwt.verify(token, sessionSecret);
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Session expired. Sign in again.', auth_required: true });
+  }
+}
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a));
+  const right = Buffer.from(String(b));
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+async function runnerFetch(route, options = {}) {
+  const response = await fetch(`${runnerUrl}${route}`, {
+    ...options,
+    headers: { 'content-type': 'application/json', 'x-runner-token': runnerToken, ...(options.headers || {}) },
+    signal: options.signal
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `Runner returned HTTP ${response.status}`);
+  return data;
+}
+
+app.get('/api/health', async (_req, res) => {
+  let runner = 'unavailable';
+  try {
+    const response = await fetch(`${runnerUrl}/health`, { signal: AbortSignal.timeout(1500) });
+    runner = response.ok ? 'online' : 'error';
+  } catch { /* runner health is shown separately */ }
+  res.json({ ok: true, service: 'agentforge', runner, database: db.open ? 'online' : 'offline' });
+});
+
+app.get('/api/status', (req, res) => {
+  let authenticated = !appPassword;
+  if (appPassword && req.cookies?.agentforge_session) {
+    try { jwt.verify(req.cookies.agentforge_session, sessionSecret); authenticated = true; } catch { authenticated = false; }
+  }
+  res.json({
+    requiresAuth: Boolean(appPassword),
+    authenticated,
+    apiKeyReady: Boolean(process.env.FREEINFERENCE_API_KEY && !/replace|your[-_ ]?key/i.test(process.env.FREEINFERENCE_API_KEY)),
+    providerBaseUrl: process.env.FREEINFERENCE_BASE_URL || 'https://freeinference.org/v1',
+    defaults,
+    maxPersistentHours: maxHours,
+    workspace: '/workspace'
+  });
+});
+
+app.post('/api/auth/login', loginLimiter, (req, res) => {
+  if (!appPassword) return res.json({ ok: true, authRequired: false });
+  if (!safeEqual(req.body?.password || '', appPassword)) return res.status(401).json({ error: 'Incorrect password.' });
+  issueSession(res, req);
+  res.json({ ok: true, authRequired: true });
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.clearCookie('agentforge_session', { path: '/', sameSite: 'strict' });
+  res.json({ ok: true });
+});
+
+app.use('/api', (req, res, next) => {
+  if (['/health', '/status', '/auth/login', '/auth/logout'].includes(req.path)) return next();
+  return requireAuth(req, res, next);
+});
+
+app.get('/api/models', async (_req, res) => {
+  try {
+    const models = await fetchProviderModels();
+    res.json({ models, source: 'FreeInference /v1/models' });
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : 'Could not retrieve model catalogue.' });
+  }
+});
+
+app.get('/api/conversations', (_req, res) => res.json({ conversations: listConversations(50) }));
+app.get('/api/runs', (_req, res) => res.json({ runs: listRuns(50) }));
+
+app.get('/api/conversations/:id/messages', (req, res) => {
+  const exists = db.prepare('SELECT id FROM conversations WHERE id = ?').get(req.params.id);
+  if (!exists) return res.status(404).json({ error: 'Conversation not found.' });
+  res.json({ messages: getMessages(req.params.id, 120).map(({ id, role, content, metadata, created_at }) => ({ id, role, content, metadata, created_at })) });
+});
+
+app.get('/api/runs/:id', (req, res) => {
+  const run = getRun(req.params.id);
+  if (!run) return res.status(404).json({ error: 'Run not found.' });
+  res.json({ run });
+});
+
+app.get('/api/runs/:id/events/history', (req, res) => {
+  const run = getRun(req.params.id);
+  if (!run) return res.status(404).json({ error: 'Run not found.' });
+  const rows = db.prepare('SELECT * FROM events WHERE run_id = ? ORDER BY id DESC LIMIT 400').all(run.id).reverse();
+  const events = rows.map(({ id, type, data_json, created_at }) => ({ event_id: id, type, ...JSON.parse(data_json), created_at }));
+  res.json({ events, lastEventId: rows.length ? rows[rows.length - 1].id : 0 });
+});
+
+app.get('/api/runs/:id/events', (req, res) => {
+  const run = getRun(req.params.id);
+  if (!run) return res.status(404).json({ error: 'Run not found.' });
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  const requestedAfter = Number(req.get('Last-Event-ID') || req.query.after || 0);
+  let lastId = Number.isFinite(requestedAfter) ? Math.max(0, requestedAfter) : 0;
+  let closed = false;
+  const writeEvents = () => {
+    if (closed) return;
+    const events = db.prepare('SELECT * FROM events WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT 200').all(run.id, lastId);
+    for (const event of events) {
+      lastId = event.id;
+      res.write(`id: ${event.id}\ndata: ${JSON.stringify({ event_id: event.id, type: event.type, ...JSON.parse(event.data_json), created_at: event.created_at })}\n\n`);
+    }
+    if (!events.length) res.write(': keep-alive\n\n');
+  };
+  writeEvents();
+  const timer = setInterval(writeEvents, 700);
+  req.on('close', () => { closed = true; clearInterval(timer); });
+});
+
+app.post('/api/runs', (req, res) => {
+  const mode = ['chat', 'agent', 'persistent'].includes(req.body?.mode) ? req.body.mode : 'agent';
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+  if (!prompt) return res.status(400).json({ error: 'Enter a prompt to start.' });
+  if (prompt.length > 30000) return res.status(413).json({ error: 'Prompt exceeds 30,000 characters.' });
+
+  let conversation = null;
+  if (req.body?.conversationId) {
+    conversation = db.prepare('SELECT * FROM conversations WHERE id = ?').get(String(req.body.conversationId));
+    if (!conversation) return res.status(404).json({ error: 'Conversation not found.' });
+  }
+  if (!conversation) conversation = createConversation(mode, prompt.slice(0, 90));
+  else db.prepare('UPDATE conversations SET mode = ?, updated_at = ? WHERE id = ?').run(mode, new Date().toISOString(), conversation.id);
+
+  const rawDuration = req.body?.durationHours;
+  const parsedDuration = rawDuration === undefined || rawDuration === null || rawDuration === '' ? 3 : Number(rawDuration);
+  const requestedHours = Number.isFinite(parsedDuration) ? Math.floor(parsedDuration) : 3;
+  const durationHours = mode === 'persistent' ? Math.max(1, Math.min(maxHours, 24, requestedHours)) : null;
+  const defaultModel = mode === 'chat' ? defaults.chat : mode === 'persistent' ? defaults.persistentExecutor : defaults.agent;
+  const executorModel = String(req.body?.model || req.body?.executorModel || defaultModel).trim();
+  const reviewerModel = String(req.body?.reviewerModel || defaults.persistentReviewer).trim();
+  if (!executorModel || executorModel.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(executorModel)) return res.status(400).json({ error: 'Invalid model ID.' });
+  if (!reviewerModel || reviewerModel.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(reviewerModel)) return res.status(400).json({ error: 'Invalid reviewer model ID.' });
+
+  const run = createRun({
+    conversationId: conversation.id,
+    mode,
+    prompt,
+    executorModel,
+    reviewerModel: mode === 'persistent' ? reviewerModel : null,
+    durationHours
+  });
+  appendMessage({ conversationId: conversation.id, runId: run.id, role: 'user', content: prompt });
+  emitEvent(run.id, 'queued', { mode, model: executorModel, reviewer_model: mode === 'persistent' ? reviewerModel : null });
+  startBackgroundRun(run.id);
+  res.status(202).json({ runId: run.id, conversationId: conversation.id, run });
+});
+
+app.post('/api/conversations/:id/follow-up', (req, res) => {
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+  if (!prompt) return res.status(400).json({ error: 'Follow-up prompt is required.' });
+  if (prompt.length > 20000) return res.status(413).json({ error: 'Follow-up is too long.' });
+  const active = getActiveRunForConversation(req.params.id);
+  if (!active) return res.status(409).json({ error: 'No active persistent run is attached to this conversation. Start a new Agent or Persistent run instead.' });
+  appendMessage({ conversationId: req.params.id, runId: active.id, role: 'user', content: prompt });
+  emitEvent(active.id, 'follow_up', { prompt });
+  res.json({ ok: true, runId: active.id, queued: true });
+});
+
+app.post('/api/runs/:id/action', (req, res) => {
+  try {
+    const run = controlRun(req.params.id, req.body?.action);
+    res.json({ run });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Could not update run.' });
+  }
+});
+
+app.get('/api/workspace/tree', async (req, res) => {
+  try {
+    const data = await runnerFetch(`/tree?path=${encodeURIComponent(req.query.path || '.')}&depth=${encodeURIComponent(req.query.depth || 4)}`);
+    res.json(data);
+  } catch (error) { res.status(502).json({ error: error instanceof Error ? error.message : 'Runner unavailable.' }); }
+});
+
+app.get('/api/workspace/file', async (req, res) => {
+  try {
+    const data = await runnerFetch(`/file?path=${encodeURIComponent(req.query.path || '')}`);
+    res.json(data);
+  } catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Could not read file.' }); }
+});
+
+app.put('/api/workspace/file', async (req, res) => {
+  try {
+    const data = await runnerFetch('/file', { method: 'PUT', body: JSON.stringify(req.body) });
+    res.json(data);
+  } catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Could not write file.' }); }
+});
+
+app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
+app.use(express.static(path.join(rootDir, 'dist'), { index: false, maxAge: '1h' }));
+app.use((_req, res) => res.sendFile(path.join(rootDir, 'dist', 'index.html')));
+
+await restoreWorkspaceSnapshot();
+startWorkspacePersistence();
+
+app.listen(port, '0.0.0.0', () => {
+  console.log(`AgentForge listening on ${port}`);
+  if (!appPassword) console.warn('APP_PASSWORD is empty: authentication is disabled. Set it before exposing this service publicly.');
+  if (!process.env.FREEINFERENCE_API_KEY) console.warn('FREEINFERENCE_API_KEY is not set. Add it to the backend environment.');
+  restartPersistentRuns(getActivePersistentRuns);
+});
