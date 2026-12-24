@@ -22,7 +22,7 @@ function getClient() {
   if (!process.env.DAYTONA_API_KEY) {
     throw new Error('DAYTONA_API_KEY is not configured on the AgentForge backend.');
   }
-  client ||= new Daytona({ requestTimeoutSeconds: 60 });
+  client ||= new Daytona();
   return client;
 }
 
@@ -78,7 +78,7 @@ async function ensureSandboxReady(sandbox) {
 
 async function ensureToolsInstalled(sandbox) {
   const setup = await sandbox.exec(
-    "mkdir -p /workspace && if ! command -v bash >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bash git python3 python3-pip curl jq build-essential; fi",
+    "mkdir -p /workspace && if ! command -v bash >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bash git python3 python3-pip python3-venv curl jq procps unzip zip build-essential; fi && git config --global user.name 'AgentForge' && git config --global user.email 'agentforge@users.noreply.github.com'",
     { timeoutSeconds: 600, executionTimeoutSeconds: 600 }
   );
   if (setup.exitCode !== undefined && setup.exitCode !== 0) {

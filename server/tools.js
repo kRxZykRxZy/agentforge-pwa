@@ -95,7 +95,7 @@ export const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'http_get',
-      description: 'Fetch an HTTP(S) URL and return its status, content type and a truncated text body. Use this for API and website checks.',
+      description: 'Fetch an HTTP(S) URL from inside the Daytona sandbox and return its status, content type and a truncated text body. Use this for API and website checks.',
       parameters: obj({ url: { type: 'string', description: 'Absolute HTTP or HTTPS URL.' } }, ['url'])
     }
   },
@@ -113,7 +113,7 @@ export const TOOL_DEFINITIONS = [
 ];
 
 export async function executeTool(name, args, signal, onOutput, environment) {
-  if (!environment && !['search_web', 'http_get'].includes(name)) {
+  if (!environment && name !== 'search_web') {
     throw new Error('This tool requires an active Daytona conversation workspace.');
   }
   switch (name) {
@@ -172,18 +172,14 @@ export async function executeTool(name, args, signal, onOutput, environment) {
     case 'http_get': {
       const target = new URL(String(args.url || ''));
       if (!['http:', 'https:'].includes(target.protocol)) throw new Error('Only HTTP and HTTPS URLs are supported.');
-      const timeout = AbortSignal.timeout(20000);
-      const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-      const response = await fetch(target, { signal: combinedSignal, redirect: 'follow' });
-      const body = (await response.text()).slice(0, 40000);
-      return {
-        status: response.status,
-        ok: response.ok,
-        content_type: response.headers.get('content-type') || '',
-        url: response.url,
-        body,
-        truncated: body.length >= 40000
-      };
+      const script = "const u=process.argv[1]; const c=new AbortController(); const t=setTimeout(()=>c.abort(),20000); fetch(u,{signal:c.signal,redirect:'follow'}).then(async r=>{const b=(await r.text()).slice(0,40000); console.log(JSON.stringify({status:r.status,ok:r.ok,content_type:r.headers.get('content-type')||'',url:r.url,body:b,truncated:b.length>=40000}));}).catch(e=>{console.error(e.message);process.exitCode=1;}).finally(()=>clearTimeout(t));";
+      const quote = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
+      const result = await runSandboxCommand(environment, `node -e ${quote(script)} ${quote(target.href)}`, {
+        timeoutMs: 25000,
+        signal
+      });
+      if (result.exit_code !== 0) throw new Error(result.stderr || 'HTTP request failed inside the Daytona sandbox.');
+      return JSON.parse(result.stdout);
     }
     case 'spawn_subagent':
       throw new Error('Subagents must be started by the parent agent orchestrator.');
