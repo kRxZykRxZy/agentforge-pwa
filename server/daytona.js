@@ -293,22 +293,29 @@ export async function listManagedEnvironments() {
   const linked = new Map(db.prepare('SELECT id, title, mode, daytona_sandbox_id, updated_at FROM conversations WHERE daytona_sandbox_id IS NOT NULL').all()
     .map((row) => [row.daytona_sandbox_id, row]));
   const environments = [];
-  for await (const sandbox of daytona.v2.list({})) {
-    const name = String(sandbox.name || '');
-    if (!name.startsWith('agentforge-')) continue;
-    const conversation = linked.get(sandbox.id) || null;
-    environments.push({
-      id: sandbox.id,
-      name,
-      state: sandbox.state || 'unknown',
-      createdAt: sandbox.createdAt || sandbox.created_at || null,
-      updatedAt: sandbox.updatedAt || sandbox.updated_at || null,
-      conversationId: conversation?.id || null,
-      conversationTitle: conversation?.title || null,
-      mode: conversation?.mode || null,
-      managed: Boolean(conversation)
-    });
-  }
+  // @daytona/sdk v2 list() returns a paginated { items, nextCursor } result,
+  // not an async iterable. Follow every page so the manager shows all sandboxes.
+  let cursor;
+  do {
+    const page = await daytona.v2.list({ ...(cursor ? { cursor } : {}), limit: 100 });
+    for (const sandbox of page.items || []) {
+      const name = String(sandbox.name || '');
+      if (!name.startsWith('agentforge-')) continue;
+      const conversation = linked.get(sandbox.id) || null;
+      environments.push({
+        id: sandbox.id,
+        name,
+        state: sandbox.state || 'unknown',
+        createdAt: sandbox.createdAt || sandbox.created_at || null,
+        updatedAt: sandbox.updatedAt || sandbox.updated_at || null,
+        conversationId: conversation?.id || null,
+        conversationTitle: conversation?.title || null,
+        mode: conversation?.mode || null,
+        managed: Boolean(conversation)
+      });
+    }
+    cursor = page.nextCursor || undefined;
+  } while (cursor);
   return environments.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
 }
 
