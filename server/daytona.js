@@ -86,7 +86,7 @@ async function ensureToolsInstalled(sandbox) {
 
 export async function getConversationEnvironment(conversationId) {
   if (!conversationId) throw new Error('A conversation ID is required to open a Daytona workspace.');
-  return withConversationLock(conversationId, async () => {
+  try { return await withConversationLock(conversationId, async () => {
     const row = db.prepare('SELECT id, mode, daytona_sandbox_id, daytona_session_id FROM conversations WHERE id = ?').get(conversationId);
     if (!row) throw new Error('Conversation not found.');
     if (row.mode === 'chat') throw new Error('Chat mode does not have a Daytona workspace.');
@@ -109,7 +109,7 @@ export async function getConversationEnvironment(conversationId) {
         name: `agentforge-${conversationId}`,
         persistent: true,
         resources: SANDBOX_RESOURCES,
-        lifecyclePolicy: { timeoutSeconds: 86400, onTimeout: 'pause' },
+        lifecyclePolicy: { timeoutSeconds: 86400, onTimeout: 'stop' },
         waitSeconds: 120,
         createTimeoutSeconds: 600
       });
@@ -140,7 +140,16 @@ export async function getConversationEnvironment(conversationId) {
     const environment = { sandbox, session };
     contexts.set(conversationId, environment);
     return environment;
-  });
+  }); } catch (error) {
+    const status = error?.statusCode ?? error?.status ?? error?.response?.status;
+    if (status === 401 || error?.name === 'DaytonaAuthenticationError') {
+      throw new Error('Daytona authentication failed (HTTP 401). The DAYTONA_API_KEY configured on Render was rejected. Check that it is valid, not expired, and issued for the Daytona project that owns these sandboxes.');
+    }
+    if (status === 403 || error?.name === 'DaytonaAuthorizationError') {
+      throw new Error('Daytona denied sandbox access (HTTP 403). The API key needs permission to create and use sandboxes in its project.');
+    }
+    throw error;
+  }
 }
 
 export async function runSandboxCommand(environment, command, {
