@@ -114,14 +114,15 @@ agent = agent.replace(old_tool_choice, new_tool_choice, 1)
 agent_path.write_text(agent)
 print("Enabled parallel_tool_calls for AgentForge model requests.")
 
+
 for source_name, ranges in {
-    "server/tools.js": [(1, 240)],
-    "server/agent.js": [(1, 230)],
-    "src/App.tsx": [(1, 180), (400, 700)]
+    "src/App.tsx": [(180, 420)],
+    "server/index.js": [(1, 260)],
+    "server/db.js": [(1, 240)]
 }.items():
     source_path = Path('/app') / source_name
     if source_path.exists():
         lines = source_path.read_text().splitlines()
         for start, end in ranges:
             if start <= len(lines):
-                print(f"INSPECT {source_name} {start}-{min(end,len(lines))}: " + "\\n".join(f"{i+1}: {lines[i]}" for i in range(start-1, min(end,len(lines)))))
+                print(f"INSPECT2 {source_name} {start}-{min(end,len(lines))}: " + "\\\\n".join(f"{i+1}: {lines[i]}" for i in range(start-1, min(end,len(lines)))))
