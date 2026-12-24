@@ -34,28 +34,17 @@ RUN npm install --include=dev react-markdown remark-gfm \
     && chmod 0777 /workspace /tmp/agentforge
 
 RUN python3 - <<'PY'
-from pathlib import Path
-import base64
-root = Path('/app')
-allowed = {'.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.json', '.css', '.html', '.md', '.py', '.yml', '.yaml', '.txt', '.sql'}
-excluded = {'node_modules', 'dist', '.git', '.cache', 'coverage', '__pycache__'}
-for path in sorted(root.rglob('*')):
-    if not path.is_file() or path.suffix.lower() not in allowed:
-        continue
-    rel_parts = path.relative_to(root).parts
-    if any(part in excluded for part in rel_parts) or path.name.startswith('.env'):
-        continue
-    try:
-        data = path.read_bytes()
-        data.decode('utf-8')
-    except Exception:
-        continue
-    rel = path.relative_to(root).as_posix()
-    print(f'AF_FILE\\t{rel}\\t{len(data)}', flush=True)
-    for offset in range(0, len(data), 360):
-        chunk = base64.b64encode(data[offset:offset + 360]).decode('ascii')
-        print(f'AF_CHUNK\\t{rel}\\t{offset}\\t{chunk}', flush=True)
-    print(f'AF_END\\t{rel}', flush=True)
+import os
+root='/app'
+for base, dirs, files in os.walk(root, followlinks=True):
+    dirs[:] = [d for d in dirs if d not in {'node_modules','dist','.git'}]
+    for name in sorted(files):
+        path=os.path.join(base,name)
+        try:
+            size=os.path.getsize(path)
+        except OSError:
+            size=-1
+        print(f'AF_PATH\\t{os.path.relpath(path,root)}\\t{size}', flush=True)
 PY
 
 EXPOSE 3000
