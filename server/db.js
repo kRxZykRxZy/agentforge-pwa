@@ -2,6 +2,11 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+
+const runEventEmitter = new EventEmitter();
+runEventEmitter.setMaxListeners(0);
+export const onRunEvent = (listener) => { runEventEmitter.on('event', listener); return () => runEventEmitter.off('event', listener); };
 import { restoreDatabaseSnapshot, startDatabasePersistence, scheduleDatabaseSnapshot } from './persistence.js';
 
 const dbPath = path.resolve(process.env.DATABASE_PATH || './data/agentforge.sqlite');
@@ -142,9 +147,12 @@ export function updateRun(id, fields) {
 }
 
 export function emitEvent(runId, type, data = {}) {
+  const createdAt = now();
   const result = db.prepare('INSERT INTO events (run_id, type, data_json, created_at) VALUES (?, ?, ?, ?)')
-    .run(runId, type, JSON.stringify(data), now());
-  return Number(result.lastInsertRowid);
+    .run(runId, type, JSON.stringify(data), createdAt);
+  const event = { event_id: Number(result.lastInsertRowid), run_id: runId, type, ...data, created_at: createdAt };
+  runEventEmitter.emit('event', event);
+  return event.event_id;
 }
 
 export function listEvents(runId, after = 0, limit = 500) {
