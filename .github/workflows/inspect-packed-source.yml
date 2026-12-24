@@ -1,0 +1,24 @@
+name: Inspect packed source
+on:
+  push:
+    paths:
+      - '.github/workflows/inspect-packed-source.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack application source
+        run: |
+          cat agentforge-source.tar.bz2.b64.part* | base64 -d | tar -xj -C /tmp
+          cd /tmp
+          zip -r "$GITHUB_WORKSPACE/server-source.zip" server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentforge-server-source
+          path: server-source.zip
+          retention-days: 1
