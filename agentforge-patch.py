@@ -331,7 +331,7 @@ good_review = '''                <div className="inspector-section">
                   ) : (
                     <div className="inspector-empty"><Sparkles size={16} /><span>The reviewer will inspect progress after each execution cycle.</span></div>
                   )}
-                </div>}'''
+                </div>'''
 if bad_review in app:
     app = app.replace(bad_review, good_review, 1)
 elif 'Normalize the supervisor review JSX' not in app:
