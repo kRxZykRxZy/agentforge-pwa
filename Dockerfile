@@ -11,7 +11,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       bash ca-certificates curl git git-lfs openssh-client python3 python3-pip \
       build-essential procps tini jq findutils grep sed coreutils tar gzip bzip2 \
     && git lfs install --system \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip install --break-system-packages --no-cache-dir ddgs
 
 WORKDIR /app
 COPY agentforge-patch.py /tmp/agentforge-patch.py
