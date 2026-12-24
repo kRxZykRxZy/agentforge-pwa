@@ -313,13 +313,19 @@ export async function listManagedEnvironments() {
 }
 
 export async function deleteManagedEnvironment(sandboxId) {
-  const linked = db.prepare('SELECT id FROM conversations WHERE daytona_sandbox_id = ?').get(sandboxId);
-  if (!linked) throw new Error('This sandbox is not linked to an AgentForge conversation.');
-  const active = db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND status IN ('queued', 'running', 'paused') LIMIT 1").get(linked.id);
-  if (active) throw new Error('Stop the active run before deleting its environment.');
   const sandbox = await getClient().v2.get(sandboxId);
+  if (!String(sandbox.name || '').startsWith('agentforge-')) {
+    throw new Error('Only AgentForge-managed Daytona sandboxes can be deleted here.');
+  }
+  const linked = db.prepare('SELECT id FROM conversations WHERE daytona_sandbox_id = ?').get(sandboxId);
+  if (linked) {
+    const active = db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND status IN ('queued', 'running', 'paused') LIMIT 1").get(linked.id);
+    if (active) throw new Error('Stop the active run before deleting its environment.');
+  }
   await sandbox.delete(120, true);
-  contexts.delete(linked.id);
-  setConversationSandbox(linked.id, null, null);
+  if (linked) {
+    contexts.delete(linked.id);
+    setConversationSandbox(linked.id, null, null);
+  }
   return { deleted: true, sandboxId };
 }
