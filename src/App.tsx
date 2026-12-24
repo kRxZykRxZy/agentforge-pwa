@@ -416,10 +416,19 @@ function App() {
     if (lastRun) localStorage.setItem('agentforge:lastRun', lastRun.id);
   };
 
-  const newConversation = () => {
-    streamRef.current?.close(); streamRef.current = null; loadedRunRef.current = null;
-    setConversationId(null); setCurrentRun(null); setMessages([]); setEvents([]); setStreamingText(''); setPrompt(''); setView('workspace');
+  const newConversation = async () => {
+    streamRef.current?.close(); streamRef.current = null; loadedRunRef.current = null; freshRunRef.current = null;
+    setCurrentRun(null); setMessages([]); setEvents([]); setStreamingText(''); setPrompt(''); setError(''); setView('workspace'); setMobileNav(false);
     localStorage.removeItem('agentforge:conversation'); localStorage.removeItem('agentforge:lastRun');
+    try {
+      const result = await jsonFetch<{ conversation: Conversation }>('/api/conversations', {
+        method: 'POST', body: JSON.stringify({ mode })
+      });
+      setConversationId(result.conversation.id);
+      setConversations(old => [result.conversation, ...old.filter(item => item.id !== result.conversation.id)].slice(0, 50));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create a new conversation.');
+    }
   };
 
   const switchMode = (nextMode: Mode) => {
