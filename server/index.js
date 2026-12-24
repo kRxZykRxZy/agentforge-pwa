@@ -121,6 +121,11 @@ app.get('/api/models', async (_req, res) => {
 });
 
 app.get('/api/conversations', (_req, res) => res.json({ conversations: listConversations(50) }));
+app.post('/api/conversations', (req, res) => {
+  const mode = ['chat', 'agent', 'persistent'].includes(req.body?.mode) ? req.body.mode : 'agent';
+  const conversation = createConversation(mode);
+  res.status(201).json({ conversation });
+});
 app.get('/api/environments', async (_req, res) => {
   try { res.json({ environments: await listManagedEnvironments() }); }
   catch (error) { res.status(502).json({ error: error instanceof Error ? error.message : 'Could not list Daytona environments.' }); }
@@ -185,7 +190,8 @@ app.post('/api/runs', (req, res) => {
   let conversation = null;
   if (req.body?.conversationId) {
     conversation = db.prepare('SELECT * FROM conversations WHERE id = ?').get(String(req.body.conversationId));
-    if (!conversation) return res.status(404).json({ error: 'Conversation not found.' });
+    // A stale client-side conversation ID should not block starting a fresh conversation.
+    if (!conversation) conversation = null;
   }
   if (!conversation) conversation = createConversation(mode, prompt.slice(0, 90));
   else {
