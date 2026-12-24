@@ -4,13 +4,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import {
   Activity, ArrowDown, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight,
   Clock3, Code2, Cpu, FileCode2, FileText, Folder, FolderOpen, Gauge, LoaderCircle,
-  LockKeyhole, Menu, MessageSquare,
+  LockKeyhole, Menu, MessageSquare, Server, Trash2,
   MoreHorizontal, Pause, Play, Plus, RefreshCw, Send, Settings2, ShieldCheck, Sparkles,
   Square, Terminal, Wrench, X, Zap
 } from 'lucide-react';
 
 type Mode = 'chat' | 'agent' | 'persistent';
-type View = 'workspace' | 'files' | 'activity';
+type View = 'workspace' | 'files' | 'activity' | 'environments';
 type RunStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
 type Model = { id: string; owned_by?: string | null };
 type Message = { id: string; role: string; content: string; metadata?: Record<string, unknown> | null; created_at: string };
@@ -27,6 +27,7 @@ type LiveEvent = {
 };
 type TreeEntry = { name: string; path: string; type: 'directory' | 'file'; size?: number; children?: TreeEntry[] };
 type Conversation = { id: string; mode: Mode; title: string; updated_at: string; last_message?: string | null };
+type Environment = { id: string; name: string; state: string; createdAt?: string | null; conversationId?: string | null; conversationTitle?: string | null; mode?: Mode | null; managed: boolean };
 type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }> };
 type StatusInfo = {
   requiresAuth: boolean; authenticated: boolean; apiKeyReady: boolean; providerBaseUrl: string;
@@ -109,6 +110,9 @@ function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [environments, setEnvironments] = useState<Environment[]>([]);
+  const [environmentsLoading, setEnvironmentsLoading] = useState(false);
+  const [deletingEnvironment, setDeletingEnvironment] = useState<string | null>(null);
   const [currentRun, setCurrentRun] = useState<Run | null>(null);
   const [events, setEvents] = useState<LiveEvent[]>([]);
   const [streamingText, setStreamingText] = useState('');
@@ -128,7 +132,7 @@ function App() {
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
   const [showModels, setShowModels] = useState(false);
   const [showMobileInspector, setShowMobileInspector] = useState(false);
-  const streamRef = useRef<EventSource | null>(null);
+  const streamRef = useRef<WebSocket | null>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const loadedRunRef = useRef<string | null>(null);
@@ -173,6 +177,24 @@ function App() {
     setConversations(result.conversations);
   }, []);
 
+  const loadEnvironments = useCallback(async () => {
+    setEnvironmentsLoading(true);
+    try { const result = await jsonFetch<{ environments: Environment[] }>('/api/environments'); setEnvironments(result.environments); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Could not load environments.'); }
+    finally { setEnvironmentsLoading(false); }
+  }, []);
+
+  const deleteEnvironment = async (environment: Environment) => {
+    if (!window.confirm('Permanently delete ' + environment.name + ' and its entire filesystem? This cannot be undone.')) return;
+    setDeletingEnvironment(environment.id);
+    try {
+      await jsonFetch('/api/environments/' + encodeURIComponent(environment.id), { method: 'DELETE' });
+      await loadEnvironments();
+      if (environment.conversationId === conversationId) { setTree([]); setSelectedFile(''); setFileContent(''); setRunnerState('offline'); }
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not delete environment.'); }
+    finally { setDeletingEnvironment(null); }
+  };
+
   const loadTree = useCallback(async () => {
     if (!conversationId) {
       setTree([]);
@@ -216,8 +238,8 @@ function App() {
   useEffect(() => {
     if (!authenticated) return;
     if (status?.apiKeyReady) loadModels();
-    loadRuns(); loadConversations(); loadTree();
-  }, [authenticated, status?.apiKeyReady, loadModels, loadRuns, loadConversations, loadTree]);
+    loadRuns(); loadConversations(); loadTree(); loadEnvironments();
+  }, [authenticated, status?.apiKeyReady, loadModels, loadRuns, loadConversations, loadTree, loadEnvironments]);
 
   useEffect(() => {
     if (!conversationId || !authenticated) return;
@@ -243,92 +265,53 @@ function App() {
     streamRef.current?.close();
     setEvents([]); setStreamingText('');
     let cancelled = false;
-    let stream: EventSource | null = null;
+    let socket: WebSocket | null = null;
+    let reconnectTimer: number | undefined;
+    let after = 0;
     const isFreshRun = freshRunRef.current === currentRun.id;
     freshRunRef.current = null;
-
+    const applyEvent = (event: LiveEvent) => {
+      const eventId = Number(event.event_id ?? event.id ?? 0);
+      if (eventId) after = Math.max(after, eventId);
+      setEvents(old => eventId && old.some(item => Number(item.event_id ?? item.id) === eventId) ? old : [...old.slice(-399), event]);
+      if (event.type === 'token' && typeof event.token === 'string') setStreamingText(old => old + event.token);
+      if (event.type === 'round' && typeof event.iteration === 'number') setCurrentRun(old => old ? { ...old, iteration: event.iteration as number } : old);
+      if (event.type === 'status' && event.status) {
+        setCurrentRun(old => old ? { ...old, status: event.status as RunStatus } : old);
+        if (['completed', 'failed', 'cancelled'].includes(event.status)) {
+          socket?.close(); loadMessages(currentRun.conversation_id).catch(() => undefined);
+          loadRuns().catch(() => undefined); loadConversations().catch(() => undefined); loadTree().catch(() => undefined); setStreamingText('');
+        }
+      }
+      if (event.type === 'assistant_message' || event.type === 'complete') { loadMessages(currentRun.conversation_id).catch(() => undefined); setStreamingText(''); }
+      if (event.type === 'error') setError(String(event.message || 'Run failed.'));
+    };
     const connect = async () => {
-      let after = 0;
       if (!isFreshRun) {
         try {
-          const history = await jsonFetch<{ events: LiveEvent[]; lastEventId: number }>(`/api/runs/${currentRun.id}/events/history`);
-          if (cancelled) return;
-          setEvents(history.events);
-          after = history.lastEventId;
+          const history = await jsonFetch<{ events: LiveEvent[]; lastEventId: number }>('/api/runs/' + currentRun.id + '/events/history');
+          if (cancelled) return; setEvents(history.events); after = history.lastEventId;
           const latestStatus = [...history.events].reverse().find(event => event.type === 'status' && event.status)?.status;
           if (latestStatus) setCurrentRun(old => old ? { ...old, status: latestStatus as RunStatus } : old);
-          if (latestStatus && ['completed', 'failed', 'cancelled'].includes(latestStatus)) {
-            loadMessages(currentRun.conversation_id).catch(() => undefined);
-            return;
-          }
-        } catch (err) {
-          if (cancelled) return;
-          setError(err instanceof Error ? err.message : 'Could not load run history.');
-        }
+          if (latestStatus && ['completed', 'failed', 'cancelled'].includes(latestStatus)) { loadMessages(currentRun.conversation_id).catch(() => undefined); return; }
+        } catch (err) { if (cancelled) return; setError(err instanceof Error ? err.message : 'Could not load run history.'); }
       }
       if (cancelled) return;
-      stream = new EventSource(`/api/runs/${currentRun.id}/events?after=${after}`);
-      streamRef.current = stream;
-      stream.onmessage = (message) => {
-        const event = JSON.parse(message.data) as LiveEvent;
-        setEvents(old => [...old.slice(-399), event]);
-        if (event.type === 'token' && typeof event.token === 'string') setStreamingText(old => old + event.token);
-        if (event.type === 'round' && typeof event.iteration === 'number') setCurrentRun(old => old ? { ...old, iteration: event.iteration as number } : old);
-        if (event.type === 'status' && event.status) {
-          setCurrentRun(old => old ? { ...old, status: event.status as RunStatus } : old);
-          if (['completed', 'failed', 'cancelled'].includes(event.status)) {
-            stream?.close();
-            loadMessages(currentRun.conversation_id).catch(() => undefined);
-            loadRuns().catch(() => undefined);
-            loadConversations().catch(() => undefined);
-            loadTree().catch(() => undefined);
-            setStreamingText('');
-          }
-        }
-        if (event.type === 'assistant_message') {
-          loadMessages(currentRun.conversation_id).catch(() => undefined);
-          setStreamingText('');
-        }
-        if (event.type === 'complete') {
-          loadMessages(currentRun.conversation_id).catch(() => undefined);
-          setStreamingText('');
-        }
-        if (event.type === 'error') setError(String(event.message || 'Run failed.'));
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      socket = new WebSocket(protocol + '//' + window.location.host + '/ws'); streamRef.current = socket;
+      socket.onopen = () => socket?.send(JSON.stringify({ type: 'subscribe', runId: currentRun.id, after }));
+      socket.onmessage = message => {
+        try { const packet = JSON.parse(String(message.data)) as { type: string; event?: LiveEvent; error?: string };
+          if (packet.type === 'event' && packet.event) applyEvent(packet.event);
+          if (packet.type === 'error') setError(packet.error || 'WebSocket error.');
+        } catch { /* Ignore malformed frames. */ }
       };
-      stream.onerror = () => { /* EventSource reconnects and resumes from Last-Event-ID. */ };
+      socket.onerror = () => setError('Live connection interrupted. Reconnecting…');
+      socket.onclose = () => { if (!cancelled && !['completed', 'failed', 'cancelled'].includes(currentRun.status)) reconnectTimer = window.setTimeout(() => { void connect(); }, 1500); };
     };
     void connect();
-    return () => { cancelled = true; stream?.close(); };
+    return () => { cancelled = true; if (reconnectTimer) window.clearTimeout(reconnectTimer); socket?.close(); };
   }, [currentRun?.id, authenticated, loadMessages, loadRuns, loadConversations, loadTree]);
-
-  useEffect(() => {
-    if (!authenticated || !currentRun || !conversationId || ['completed', 'failed', 'cancelled'].includes(currentRun.status)) return;
-    let cancelled = false;
-    const refreshLatest = async () => {
-      try {
-        const [history, runResult] = await Promise.all([
-          jsonFetch<{ events: LiveEvent[] }>('/api/runs/' + currentRun.id + '/events/history'),
-          jsonFetch<{ run: Run }>('/api/runs/' + currentRun.id)
-        ]);
-        if (cancelled) return;
-        setEvents(old => {
-          const merged = new Map<string, LiveEvent>();
-          for (const event of [...old, ...history.events]) {
-            if (event.event_id !== undefined) merged.set(String(event.event_id), event);
-          }
-          return [...merged.values()].sort((a, b) => Number(a.id) - Number(b.id)).slice(-400);
-        });
-        setCurrentRun(runResult.run);
-        await loadMessages(conversationId);
-      } catch {
-        // The live event stream remains the primary update path; retry on the next poll.
-      }
-    };
-    const timer = window.setInterval(refreshLatest, 2500);
-    void refreshLatest();
-    return () => { cancelled = true; window.clearInterval(timer); };
-  }, [authenticated, currentRun?.id, currentRun?.status, conversationId, loadMessages]);
-
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages, streamingText, events.length]);
@@ -509,6 +492,7 @@ function App() {
           <div className="nav-caption secondary-caption">ENVIRONMENT</div>
           <button className={`nav-item ${view === 'files' ? 'active' : ''}`} onClick={() => { setView('files'); setMobileNav(false); loadTree(); }}><Folder size={17} /> Files</button>
           <button className={`nav-item ${view === 'activity' ? 'active' : ''}`} onClick={() => { setView('activity'); setMobileNav(false); }}><Activity size={17} /> Activity</button>
+          <button className={`nav-item ${view === 'environments' ? 'active' : ''}`} onClick={() => { setView('environments'); setMobileNav(false); loadEnvironments(); }}><Server size={17} /> Environments <span className="nav-pill">{environments.length}</span></button>
           <div className="nav-caption recent-caption">RECENT WORKSPACES</div>
           <div className="recent-list">{conversations.map(conversation => <button key={conversation.id} className={`recent-item ${conversationId === conversation.id ? 'active' : ''}`} onClick={() => openConversation(conversation)}><span className={`recent-mode ${conversation.mode}`}>{conversation.mode === 'chat' ? <MessageSquare size={13} /> : conversation.mode === 'agent' ? <Bot size={13} /> : <Clock3 size={13} />}</span><span className="recent-title">{conversation.title}</span></button>)}{!conversations.length && <div className="recent-empty">Your conversations will show here.</div>}</div>
         </div>
@@ -523,7 +507,7 @@ function App() {
 
       <main className="main-area">
         <header className="topbar">
-          <div className="topbar-left"><button className="icon-button mobile-menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumb"><span>Workspace</span><ChevronRight size={14} /><strong>{view === 'files' ? 'Files' : view === 'activity' ? 'Activity' : mode === 'chat' ? 'Chat' : mode === 'agent' ? 'Agent' : 'Persistent'}</strong></div></div>
+          <div className="topbar-left"><button className="icon-button mobile-menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumb"><span>Workspace</span><ChevronRight size={14} /><strong>{view === 'files' ? 'Files' : view === 'activity' ? 'Activity' : view === 'environments' ? 'Environments' : mode === 'chat' ? 'Chat' : mode === 'agent' ? 'Agent' : 'Persistent'}</strong></div></div>
           <div className="topbar-right">
             <div className={`connection-chip ${status?.apiKeyReady ? '' : 'warning'}`}><span className="health-dot" />{status?.apiKeyReady ? 'Provider connected' : 'API key needed'}</div>
             {installPrompt && <button className="install-button" onClick={installApp}><ArrowDown size={14} /> Install app</button>}
@@ -543,6 +527,18 @@ function App() {
             </div>
             <div className="file-preview">
               {selectedFile ? <><div className="file-toolbar"><div><FileCode2 size={15} /><strong>{selectedFile}</strong></div><span>{fileLoading ? 'Loading…' : 'Read-only preview'}</span></div><pre>{fileContent}</pre></> : <div className="file-empty-state"><div className="empty-icon"><Code2 size={24} /></div><h3>Choose a file</h3><p>Select a file in the workspace tree to inspect its contents.</p></div>}
+            </div>
+          </section>
+        ) : view === 'environments' ? (
+          <section className="activity-page environments-page">
+            <div className="page-title-row"><div><div className="eyebrow">DAYTONA MANAGEMENT</div><h1>Environments</h1><p>Inspect AgentForge sandboxes and permanently remove their filesystems.</p></div><button className="secondary-button" onClick={loadEnvironments} disabled={environmentsLoading}><RefreshCw size={15} /> {environmentsLoading ? 'Refreshing…' : 'Refresh'}</button></div>
+            <div className="environment-summary"><div><span>Total environments</span><strong>{environments.length}</strong></div><div><span>Running</span><strong>{environments.filter(item => item.state === 'started' || item.state === 'running').length}</strong></div><div><span>Stopped / paused</span><strong>{environments.filter(item => item.state === 'stopped' || item.state === 'paused').length}</strong></div></div>
+            <div className="environment-list">
+              {environments.map(environment => <article className="environment-card" key={environment.id}>
+                <div className="environment-card-main"><div className="environment-icon"><Server size={18} /></div><div className="environment-info"><strong>{environment.conversationTitle || environment.name}</strong><small>{environment.name} · {environment.mode || 'unlinked'}</small><code>{environment.id}</code></div><span className={'environment-state ' + environment.state}><i />{environment.state}</span></div>
+                <div className="environment-card-footer"><span>{environment.createdAt ? 'Created ' + new Date(environment.createdAt).toLocaleString() : 'Creation time unavailable'}</span><button className="danger-button" onClick={() => deleteEnvironment(environment)} disabled={deletingEnvironment === environment.id}><Trash2 size={14} />{deletingEnvironment === environment.id ? 'Deleting…' : 'Delete filesystem'}</button></div>
+              </article>)}
+              {!environments.length && <div className="empty-state"><Server size={25} /><h3>No environments found</h3><p>Agent and Persistent conversations create Daytona environments when first used.</p></div>}
             </div>
           </section>
         ) : view === 'activity' ? (
