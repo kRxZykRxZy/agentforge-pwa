@@ -33,7 +33,30 @@ RUN npm install --include=dev react-markdown remark-gfm \
     && mkdir -p /workspace /tmp/agentforge \
     && chmod 0777 /workspace /tmp/agentforge
 
-RUN dist_dir="$(find /app -type d -name dist -print -quit)" && tar -czf "$dist_dir/__agentforge_source_export.tar.gz" --exclude=./node_modules --exclude=./.git --exclude=./dist -C /app .
+RUN python3 - <<'PY'
+from pathlib import Path
+import base64
+root = Path('/app')
+allowed = {'.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.json', '.css', '.html', '.md', '.py', '.yml', '.yaml', '.txt', '.sql'}
+excluded = {'node_modules', 'dist', '.git', '.cache', 'coverage', '__pycache__'}
+for path in sorted(root.rglob('*')):
+    if not path.is_file() or path.suffix.lower() not in allowed:
+        continue
+    rel_parts = path.relative_to(root).parts
+    if any(part in excluded for part in rel_parts) or path.name.startswith('.env'):
+        continue
+    try:
+        data = path.read_bytes()
+        data.decode('utf-8')
+    except Exception:
+        continue
+    rel = path.relative_to(root).as_posix()
+    print(f'AF_FILE\\t{rel}\\t{len(data)}', flush=True)
+    for offset in range(0, len(data), 360):
+        chunk = base64.b64encode(data[offset:offset + 360]).decode('ascii')
+        print(f'AF_CHUNK\\t{rel}\\t{offset}\\t{chunk}', flush=True)
+    print(f'AF_END\\t{rel}', flush=True)
+PY
 
 EXPOSE 3000
 ENTRYPOINT ["/usr/bin/tini", "--"]
