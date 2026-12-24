@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events';
 const runEventEmitter = new EventEmitter();
 runEventEmitter.setMaxListeners(0);
 export const onRunEvent = (listener) => { runEventEmitter.on('event', listener); return () => runEventEmitter.off('event', listener); };
+export const onRunMessage = (listener) => { runEventEmitter.on('message', listener); return () => runEventEmitter.off('message', listener); };
 import { restoreDatabaseSnapshot, startDatabasePersistence, scheduleDatabaseSnapshot } from './persistence.js';
 
 const dbPath = path.resolve(process.env.DATABASE_PATH || './data/agentforge.sqlite');
@@ -106,7 +107,12 @@ export function appendMessage({ conversationId, runId = null, role, content = ''
     VALUES (?, ?, ?, ?, ?, ?, ?)`)
     .run(id, conversationId, runId, role, String(content ?? ''), metadata ? JSON.stringify(metadata) : null, timestamp);
   db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(timestamp, conversationId);
-  return db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  const saved = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  if (runId) runEventEmitter.emit('message', {
+    id, run_id: runId, conversation_id: conversationId, role, content: String(content ?? ''),
+    metadata: metadata || null, created_at: timestamp
+  });
+  return saved;
 }
 
 export function getMessages(conversationId, limit = 80) {
