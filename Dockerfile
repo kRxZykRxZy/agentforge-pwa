@@ -27,7 +27,7 @@ RUN cat /tmp/agentforge-source.tar.bz2.b64.part* | base64 -d | tar -xj -C /app \
     && echo '--- HOMEMADE INSPECTION: runner.js ---' \
     && sed -n '1,360p' /app/server/runner.js \
     && echo '--- APP TSX ERROR CONTEXT ---' \
-    && sed -n '615,630p' /app/src/App.tsx
+    && sed -n '623p' /app/src/App.tsx | base64 -w0
 COPY mobile.css /tmp/mobile.css
 
 RUN npm install --include=dev react-markdown remark-gfm \
