@@ -12,7 +12,7 @@ import {
   getActivePersistentRuns
 } from './db.js';
 import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults } from './agent.js';
-import { restoreWorkspaceSnapshot, startWorkspacePersistence } from './persistence.js';
+import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle } from './daytona.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -22,8 +22,6 @@ const appPassword = process.env.APP_PASSWORD || '';
 const sessionSecret = process.env.SESSION_SECRET || crypto.randomBytes(48).toString('hex');
 const configuredMaxHours = Number(process.env.PERSISTENT_MAX_HOURS ?? 24);
 const maxHours = Number.isFinite(configuredMaxHours) ? Math.max(1, Math.min(24, Math.floor(configuredMaxHours))) : 24;
-const runnerUrl = (process.env.RUNNER_URL || 'http://127.0.0.1:3020').replace(/\/$/, '');
-const runnerToken = process.env.RUNNER_TOKEN || 'development-runner-token';
 
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '2mb' }));
@@ -68,24 +66,13 @@ function safeEqual(a, b) {
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
-async function runnerFetch(route, options = {}) {
-  const response = await fetch(`${runnerUrl}${route}`, {
-    ...options,
-    headers: { 'content-type': 'application/json', 'x-runner-token': runnerToken, ...(options.headers || {}) },
-    signal: options.signal
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'agentforge',
+    daytona: process.env.DAYTONA_API_KEY ? 'configured' : 'missing',
+    database: db.open ? 'online' : 'offline'
   });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `Runner returned HTTP ${response.status}`);
-  return data;
-}
-
-app.get('/api/health', async (_req, res) => {
-  let runner = 'unavailable';
-  try {
-    const response = await fetch(`${runnerUrl}/health`, { signal: AbortSignal.timeout(1500) });
-    runner = response.ok ? 'online' : 'error';
-  } catch { /* runner health is shown separately */ }
-  res.json({ ok: true, service: 'agentforge', runner, database: db.open ? 'online' : 'offline' });
 });
 
 app.get('/api/status', (req, res) => {
@@ -97,6 +84,7 @@ app.get('/api/status', (req, res) => {
     requiresAuth: Boolean(appPassword),
     authenticated,
     apiKeyReady: Boolean(process.env.FREEINFERENCE_API_KEY && !/replace|your[-_ ]?key/i.test(process.env.FREEINFERENCE_API_KEY)),
+    daytonaReady: Boolean(process.env.DAYTONA_API_KEY),
     providerBaseUrl: process.env.FREEINFERENCE_BASE_URL || 'https://freeinference.org/v1',
     defaults,
     maxPersistentHours: maxHours,
@@ -181,6 +169,7 @@ app.post('/api/runs', (req, res) => {
   const mode = ['chat', 'agent', 'persistent'].includes(req.body?.mode) ? req.body.mode : 'agent';
   const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
   if (!prompt) return res.status(400).json({ error: 'Enter a prompt to start.' });
+  if (mode !== 'chat' && !process.env.DAYTONA_API_KEY) return res.status(503).json({ error: 'DAYTONA_API_KEY is not configured on the backend.' });
   if (prompt.length > 30000) return res.status(413).json({ error: 'Prompt exceeds 30,000 characters.' });
 
   let conversation = null;
@@ -189,7 +178,11 @@ app.post('/api/runs', (req, res) => {
     if (!conversation) return res.status(404).json({ error: 'Conversation not found.' });
   }
   if (!conversation) conversation = createConversation(mode, prompt.slice(0, 90));
-  else db.prepare('UPDATE conversations SET mode = ?, updated_at = ? WHERE id = ?').run(mode, new Date().toISOString(), conversation.id);
+  else {
+    const active = db.prepare(\"SELECT id, mode, status FROM runs WHERE conversation_id = ? AND status IN ('running', 'queued', 'paused') ORDER BY created_at DESC LIMIT 1\").get(conversation.id);
+    if (active) return res.status(409).json({ error: 'This conversation already has an active run. Wait for it to finish or stop it before starting another.' });
+    db.prepare('UPDATE conversations SET mode = ?, updated_at = ? WHERE id = ?').run(mode, new Date().toISOString(), conversation.id);
+  }
 
   const rawDuration = req.body?.durationHours;
   const parsedDuration = rawDuration === undefined || rawDuration === null || rawDuration === '' ? 3 : Number(rawDuration);
@@ -226,42 +219,54 @@ app.post('/api/conversations/:id/follow-up', (req, res) => {
   res.json({ ok: true, runId: active.id, queued: true });
 });
 
-app.post('/api/runs/:id/action', (req, res) => {
+app.post('/api/runs/:id/action', async (req, res) => {
   try {
-    const run = controlRun(req.params.id, req.body?.action);
+    const run = await controlRun(req.params.id, req.body?.action);
     res.json({ run });
   } catch (error) {
     res.status(400).json({ error: error instanceof Error ? error.message : 'Could not update run.' });
   }
 });
 
+async function withWorkspace(conversationId, callback) {
+  if (!conversationId) throw new Error('Select an Agent or Persistent conversation to open its workspace.');
+  const environment = await getConversationEnvironment(String(conversationId));
+  try {
+    return await callback(environment);
+  } finally {
+    await pauseConversationSandboxIfIdle(String(conversationId)).catch((error) => {
+      console.warn('Could not pause idle Daytona workspace:', error?.message || error);
+    });
+  }
+}
+
 app.get('/api/workspace/tree', async (req, res) => {
   try {
-    const data = await runnerFetch(`/tree?path=${encodeURIComponent(req.query.path || '.')}&depth=${encodeURIComponent(req.query.depth || 4)}`);
+    const data = await withWorkspace(req.query.conversationId, (environment) =>
+      listWorkspaceFiles(environment, req.query.path || '.', req.query.depth || 4));
     res.json(data);
-  } catch (error) { res.status(502).json({ error: error instanceof Error ? error.message : 'Runner unavailable.' }); }
+  } catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Could not list Daytona workspace.' }); }
 });
 
 app.get('/api/workspace/file', async (req, res) => {
   try {
-    const data = await runnerFetch(`/file?path=${encodeURIComponent(req.query.path || '')}`);
+    const data = await withWorkspace(req.query.conversationId, (environment) =>
+      readWorkspaceFile(environment, req.query.path || ''));
     res.json(data);
-  } catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Could not read file.' }); }
+  } catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Could not read Daytona file.' }); }
 });
 
 app.put('/api/workspace/file', async (req, res) => {
   try {
-    const data = await runnerFetch('/file', { method: 'PUT', body: JSON.stringify(req.body) });
+    const data = await withWorkspace(req.body?.conversationId, (environment) =>
+      writeWorkspaceFile(environment, req.body?.path || '', req.body?.content || ''));
     res.json(data);
-  } catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Could not write file.' }); }
+  } catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Could not write Daytona file.' }); }
 });
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
 app.use(express.static(path.join(rootDir, 'dist'), { index: false, maxAge: '1h' }));
 app.use((_req, res) => res.sendFile(path.join(rootDir, 'dist', 'index.html')));
-
-await restoreWorkspaceSnapshot();
-startWorkspacePersistence();
 
 app.listen(port, '0.0.0.0', () => {
   console.log(`AgentForge listening on ${port}`);
