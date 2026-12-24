@@ -29,7 +29,9 @@ RUN npm install --include=dev react-markdown remark-gfm \
     && npm run typecheck \
     && npm run build \
     && find /app -type d -name dist -exec sh -c 'mkdir -p "$1/assets"; cp /tmp/mobile.css "$1/assets/mobile.css"; if [ -f "$1/index.html" ]; then sed -i "s#</head>#<link rel=\\"stylesheet\\" href=\\"/assets/mobile.css\\"></head>#" "$1/index.html"; fi' _ {} + \
-    && npm prune --omit=dev \
+    && dist_dir="$(find /app -type d -name dist -print -quit)" \\
+    && tar -czf "$dist_dir/__agentforge_source_export.tar.gz" --exclude=./node_modules --exclude=./.git --exclude=./dist -C /app . \\
+    && npm prune --omit=dev \\
     && mkdir -p /workspace /tmp/agentforge \
     && chmod 0777 /workspace /tmp/agentforge
 
