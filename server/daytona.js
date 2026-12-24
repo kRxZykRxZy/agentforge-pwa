@@ -19,10 +19,13 @@ let client;
 let imagePromise;
 
 function getClient() {
-  if (!process.env.DAYTONA_API_KEY) {
+  const apiKey = process.env.DAYTONA_API_KEY?.trim();
+  if (!apiKey) {
     throw new Error('DAYTONA_API_KEY is not configured on the AgentForge backend.');
   }
-  client ||= new Daytona();
+  // Pass the Render secret explicitly so the SDK cannot select a different
+  // credential source from its environment/configuration fallback.
+  client ||= new Daytona({ apiKey });
   return client;
 }
 
@@ -86,16 +89,19 @@ async function ensureToolsInstalled(sandbox) {
 
 export async function getConversationEnvironment(conversationId) {
   if (!conversationId) throw new Error('A conversation ID is required to open a Daytona workspace.');
+  let stage = 'load_conversation';
   try { return await withConversationLock(conversationId, async () => {
     const row = db.prepare('SELECT id, mode, daytona_sandbox_id, daytona_session_id FROM conversations WHERE id = ?').get(conversationId);
     if (!row) throw new Error('Conversation not found.');
     if (row.mode === 'chat') throw new Error('Chat mode does not have a Daytona workspace.');
 
     const cached = contexts.get(conversationId);
+    stage = 'initialize_client';
     const daytona = getClient();
     let sandbox = cached?.sandbox || null;
 
     if (!sandbox && row.daytona_sandbox_id) {
+      stage = 'retrieve_existing_sandbox';
       try {
         sandbox = await daytona.v2.get(row.daytona_sandbox_id);
       } catch (error) {
@@ -104,7 +110,9 @@ export async function getConversationEnvironment(conversationId) {
     }
 
     if (!sandbox) {
+      stage = 'pull_image';
       const image = await ensureImage();
+      stage = 'create_sandbox';
       sandbox = await daytona.v2.create(image, {
         name: `agentforge-${conversationId}`,
         persistent: true,
@@ -115,9 +123,12 @@ export async function getConversationEnvironment(conversationId) {
       });
     }
 
+    stage = 'start_sandbox';
     await ensureSandboxReady(sandbox);
+    stage = 'install_workspace_tools';
     await ensureToolsInstalled(sandbox);
 
+    stage = 'connect_shell_session';
     let session = cached?.session || null;
     if (!session && row.daytona_session_id) {
       try {
@@ -128,6 +139,7 @@ export async function getConversationEnvironment(conversationId) {
       }
     }
     if (!session) {
+      stage = 'create_shell_session';
       session = await sandbox.process.createSession({
         cwd: WORKSPACE,
         shell: '/bin/bash',
@@ -136,12 +148,22 @@ export async function getConversationEnvironment(conversationId) {
       });
     }
 
+    stage = 'save_sandbox_reference';
     setConversationSandbox(conversationId, sandbox.id, session.id);
     const environment = { sandbox, session };
     contexts.set(conversationId, environment);
     return environment;
   }); } catch (error) {
     const status = error?.statusCode ?? error?.status ?? error?.response?.status;
+    // Log diagnostic metadata only. Never log the API key, request headers,
+    // response body, or raw SDK error message.
+    console.error('[Daytona] workspace operation failed', {
+      stage,
+      name: typeof error?.name === 'string' ? error.name : 'Error',
+      status: Number.isInteger(status) ? status : undefined,
+      code: typeof error?.code === 'string' ? error.code.slice(0, 80) : undefined,
+      requestId: typeof error?.requestId === 'string' ? error.requestId.slice(0, 120) : undefined
+    });
     if (status === 401 || error?.name === 'DaytonaAuthenticationError') {
       throw new Error('Daytona authentication failed (HTTP 401). The DAYTONA_API_KEY configured on Render was rejected. Check that it is valid, not expired, and issued for the Daytona project that owns these sandboxes.');
     }
