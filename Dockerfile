@@ -17,9 +17,11 @@ WORKDIR /app
 COPY agentforge-source.tar.bz2.b64.part* /tmp/
 RUN cat /tmp/agentforge-source.tar.bz2.b64.part* | base64 -d | tar -xj -C /app \
     && rm /tmp/agentforge-source.tar.bz2.b64.part*
+COPY mobile.css /tmp/mobile.css
 
 RUN npm install --include=dev \
     && npm run build \
+    && find /app -type d -name dist -exec sh -c 'mkdir -p "$1/assets"; cp /tmp/mobile.css "$1/assets/mobile.css"; if [ -f "$1/index.html" ]; then sed -i "s#</head>#<link rel=\\"stylesheet\\" href=\\"/assets/mobile.css\\"></head>#" "$1/index.html"; fi' _ {} \; \
     && npm prune --omit=dev \
     && mkdir -p /workspace /tmp/agentforge \
     && chmod 0777 /workspace /tmp/agentforge
