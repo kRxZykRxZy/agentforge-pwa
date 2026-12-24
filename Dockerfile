@@ -14,9 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY agentforge-source.tar.bz2.b64 /tmp/agentforge-source.b64
-RUN base64 -d /tmp/agentforge-source.b64 | tar -xj -C /app \
-    && rm /tmp/agentforge-source.b64
+COPY agentforge-source.tar.bz2.b64.part* /tmp/
+RUN cat /tmp/agentforge-source.tar.bz2.b64.part* | base64 -d | tar -xj -C /app \
+    && rm /tmp/agentforge-source.tar.bz2.b64.part*
 
 RUN npm install --include=dev \
     && npm run build \
