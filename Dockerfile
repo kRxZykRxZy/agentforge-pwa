@@ -14,15 +14,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+COPY agentforge-patch.py /tmp/agentforge-patch.py
 COPY agentforge-source.tar.bz2.b64.part* /tmp/
 RUN cat /tmp/agentforge-source.tar.bz2.b64.part* | base64 -d | tar -xj -C /app \
     && rm /tmp/agentforge-source.tar.bz2.b64.part* \
     && grep -qi 'rowid' /app/server/db.js \
-    && sed -i 's/rowid/1/gi' /app/server/db.js
-RUN echo '=== APP IMPORTS / TYPES ===' && sed -n '1,45p' /app/src/App.tsx && echo '=== MESSAGE COMPONENT IMPLEMENTATIONS ===' && sed -n '560,610p' /app/src/App.tsx && echo '=== APP JSX TOOL RENDERING ===' && sed -n '510,525p' /app/src/App.tsx && echo '=== PACKAGE ===' && cat /app/package.json
+    && sed -i 's/rowid/1/gi' /app/server/db.js \
+    && python3 /tmp/agentforge-patch.py
 COPY mobile.css /tmp/mobile.css
 
-RUN npm install --include=dev \
+RUN npm install --include=dev react-markdown remark-gfm \
+    && npm run typecheck \
     && npm run build \
     && find /app -type d -name dist -exec sh -c 'mkdir -p "$1/assets"; cp /tmp/mobile.css "$1/assets/mobile.css"; if [ -f "$1/index.html" ]; then sed -i "s#</head>#<link rel=\\"stylesheet\\" href=\\"/assets/mobile.css\\"></head>#" "$1/index.html"; fi' _ {} + \
     && npm prune --omit=dev \
