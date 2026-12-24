@@ -103,3 +103,11 @@ if ".tool-call-feed" not in css:
     css += css_add
 css_path.write_text(css)
 print("Patched AgentForge: markdown rendering, visible tool calls, isolated mode sessions, and reliable New Chat.")
+
+
+agent_source = Path('/app/server/agent.js')
+if agent_source.exists():
+    lines = agent_source.read_text().splitlines()
+    for i, line in enumerate(lines):
+        if any(term in line for term in ('tool_calls', 'executeTool', 'streamCompletion', 'tool_call_id')):
+            print(f'AGENT_SOURCE {i+1}: ' + '\\n'.join(f'{j+1}: {lines[j]}' for j in range(max(0,i-5), min(len(lines),i+13))))
