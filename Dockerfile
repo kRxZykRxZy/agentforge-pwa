@@ -34,17 +34,29 @@ RUN npm install --include=dev react-markdown remark-gfm \
     && chmod 0777 /workspace /tmp/agentforge
 
 RUN python3 - <<'PY'
-import os
+import os, base64
 root='/app'
-for base, dirs, files in os.walk(root, followlinks=True):
-    dirs[:] = [d for d in dirs if d not in {'node_modules','dist','.git'}]
-    for name in sorted(files):
+excluded={'node_modules','dist','.git','.cache','coverage','__pycache__'}
+allowed={'.js','.mjs','.cjs','.ts','.tsx','.jsx','.json','.css','.html','.md','.py','.yml','.yaml','.txt','.sql','.svg','.example'}
+for base, dirs, names in os.walk(root, followlinks=True):
+    dirs[:] = [d for d in dirs if d not in excluded]
+    for name in sorted(names):
         path=os.path.join(base,name)
+        rel=os.path.relpath(path,root).replace(os.sep,'/')
+        if name.startswith('.env') and name != '.env.example':
+            continue
+        if os.path.splitext(name)[1].lower() not in allowed and name not in {'.gitignore'}:
+            continue
         try:
-            size=os.path.getsize(path)
-        except OSError:
-            size=-1
-        print(f'AF_PATH\\t{os.path.relpath(path,root)}\\t{size}', flush=True)
+            data=open(path,'rb').read()
+            data.decode('utf-8')
+        except Exception:
+            continue
+        print(f'AF_FILE\\t{rel}\\t{len(data)}', flush=True)
+        for offset in range(0,len(data),360):
+            chunk=base64.b64encode(data[offset:offset+360]).decode('ascii')
+            print(f'AF_CHUNK\\t{rel}\\t{offset}\\t{chunk}', flush=True)
+        print(f'AF_END\\t{rel}', flush=True)
 PY
 
 EXPOSE 3000
