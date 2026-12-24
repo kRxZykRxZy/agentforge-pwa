@@ -4,15 +4,17 @@ import cookieParser from 'cookie-parser';
 import jwt from 'jsonwebtoken';
 import rateLimit from 'express-rate-limit';
 import crypto from 'node:crypto';
+import { createServer } from 'node:http';
+import { WebSocketServer, WebSocket } from 'ws';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   db, createConversation, appendMessage, getMessages, createRun, getRun,
-  listConversations, listRuns, emitEvent, getActiveRunForConversation,
+  listConversations, listRuns, emitEvent, listEvents, onRunEvent, getActiveRunForConversation,
   getActivePersistentRuns
 } from './db.js';
 import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults } from './agent.js';
-import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle } from './daytona.js';
+import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment } from './daytona.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -119,6 +121,14 @@ app.get('/api/models', async (_req, res) => {
 });
 
 app.get('/api/conversations', (_req, res) => res.json({ conversations: listConversations(50) }));
+app.get('/api/environments', async (_req, res) => {
+  try { res.json({ environments: await listManagedEnvironments() }); }
+  catch (error) { res.status(502).json({ error: error instanceof Error ? error.message : 'Could not list Daytona environments.' }); }
+});
+app.delete('/api/environments/:id', async (req, res) => {
+  try { res.json(await deleteManagedEnvironment(String(req.params.id))); }
+  catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Could not delete Daytona environment.' }); }
+});
 app.get('/api/runs', (_req, res) => res.json({ runs: listRuns(50) }));
 
 app.get('/api/conversations/:id/messages', (req, res) => {
@@ -268,8 +278,52 @@ app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not foun
 app.use(express.static(path.join(rootDir, 'dist'), { index: false, maxAge: '1h' }));
 app.use((_req, res) => res.sendFile(path.join(rootDir, 'dist', 'index.html')));
 
-app.listen(port, '0.0.0.0', () => {
-  console.log(`AgentForge listening on ${port}`);
+const server = createServer(app);
+const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+server.on('upgrade', (req, socket, head) => {
+  const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+  if (pathname !== '/ws') { socket.destroy(); return; }
+  if (appPassword) {
+    const cookie = String(req.headers.cookie || '').split(';').map((part) => part.trim()).find((part) => part.startsWith('agentforge_session='));
+    const token = cookie ? decodeURIComponent(cookie.slice('agentforge_session='.length)) : '';
+    try { if (!token) throw new Error('missing'); jwt.verify(token, sessionSecret); }
+    catch { socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
+  }
+  const origin = req.headers.origin;
+  if (origin) {
+    try { if (new URL(origin).host !== req.headers.host) { socket.destroy(); return; } }
+    catch { socket.destroy(); return; }
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+});
+wss.on('connection', (ws) => {
+  const subscriptions = new Set();
+  const unsubscribe = onRunEvent((event) => {
+    if (subscriptions.has(event.run_id) && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'event', event }));
+    }
+  });
+  ws.on('message', async (raw) => {
+    let message;
+    try { message = JSON.parse(raw.toString()); } catch { ws.send(JSON.stringify({ type: 'error', error: 'Invalid WebSocket message.' })); return; }
+    if (message.type !== 'subscribe' || typeof message.runId !== 'string') return;
+    const run = getRun(message.runId);
+    if (!run) { ws.send(JSON.stringify({ type: 'error', error: 'Run not found.' })); return; }
+    subscriptions.add(run.id);
+    const after = Math.max(0, Number(message.after) || 0);
+    const history = listEvents(run.id, after, 1000).map((row) => ({
+      event_id: row.id, run_id: run.id, type: row.type, ...row.data, created_at: row.created_at
+    }));
+    for (const event of history) {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'event', event }));
+    }
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'subscribed', runId: run.id, lastEventId: history.at(-1)?.event_id || after }));
+  });
+  ws.on('close', unsubscribe);
+  ws.on('error', unsubscribe);
+});
+server.listen(port, '0.0.0.0', () => {
+  console.log(`AgentForge listening on ${port} (HTTP + WebSocket)`);
   if (!appPassword) console.warn('APP_PASSWORD is empty: authentication is disabled. Set it before exposing this service publicly.');
   if (!process.env.FREEINFERENCE_API_KEY) console.warn('FREEINFERENCE_API_KEY is not set. Add it to the backend environment.');
   restartPersistentRuns(getActivePersistentRuns);
