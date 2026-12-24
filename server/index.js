@@ -179,7 +179,7 @@ app.post('/api/runs', (req, res) => {
   }
   if (!conversation) conversation = createConversation(mode, prompt.slice(0, 90));
   else {
-    const active = db.prepare(\"SELECT id, mode, status FROM runs WHERE conversation_id = ? AND status IN ('running', 'queued', 'paused') ORDER BY created_at DESC LIMIT 1\").get(conversation.id);
+    const active = db.prepare("SELECT id, mode, status FROM runs WHERE conversation_id = ? AND status IN ('running', 'queued', 'paused') ORDER BY created_at DESC LIMIT 1").get(conversation.id);
     if (active) return res.status(409).json({ error: 'This conversation already has an active run. Wait for it to finish or stop it before starting another.' });
     db.prepare('UPDATE conversations SET mode = ?, updated_at = ? WHERE id = ?').run(mode, new Date().toISOString(), conversation.id);
   }
