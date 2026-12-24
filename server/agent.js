@@ -461,7 +461,12 @@ async function performRun(run, signal) {
     }
   } catch (error) {
     if (signal.aborted || currentStatus(run.id) === 'cancelled') return;
-    const message = error instanceof Error ? error.message : 'Agent run failed.';
+    const statusCode = error?.statusCode ?? error?.status ?? error?.response?.status;
+    const message = statusCode === 401
+      ? 'Provider authentication failed (HTTP 401). FreeInference rejected FREEINFERENCE_API_KEY; check that the key is valid and active.'
+      : statusCode === 403
+        ? 'Provider access denied (HTTP 403). Check the model permissions and account access for this FreeInference key.'
+        : error instanceof Error ? error.message : 'Agent run failed.';
     updateRun(run.id, { status: 'failed', error: message, ended_at: new Date().toISOString(), updated_at: new Date().toISOString() });
     emitEvent(run.id, 'error', { message });
     emitEvent(run.id, 'status', { status: 'failed', error: message });
