@@ -19,7 +19,7 @@ RUN cat /tmp/agentforge-source.tar.bz2.b64.part* | base64 -d | tar -xj -C /app \
     && rm /tmp/agentforge-source.tar.bz2.b64.part* \
     && grep -qi 'rowid' /app/server/db.js \
     && sed -i 's/rowid/1/gi' /app/server/db.js
-RUN echo '=== APP SOURCE TREE ===' && find /app -maxdepth 3 -type f | sort | head -250 && echo '=== CHAT / MODE / MARKDOWN REFERENCES ===' && grep -RInE 'new.?chat|setMode|mode|tool_calls|react-markdown|markdown|messages' /app --include='*.js' --include='*.jsx' --include='*.ts' --include='*.tsx' --exclude-dir=node_modules | head -300 || true
+RUN echo '=== APP STATE / EFFECTS ===' && sed -n '85,245p' /app/src/App.tsx && echo '=== APP SEND / CONVERSATION HANDLERS ===' && sed -n '300,415p' /app/src/App.tsx && echo '=== MESSAGE COMPONENTS ===' && grep -RInE 'function MessageBubble|const MessageBubble|function Tool|tool_calls|tool_call' /app/src --include='*.tsx' --include='*.ts' --include='*.jsx' --include='*.js' | head -100 && echo '=== SOURCE FILES ===' && find /app/src -maxdepth 2 -type f | sort
 COPY mobile.css /tmp/mobile.css
 
 RUN npm install --include=dev \
