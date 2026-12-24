@@ -310,3 +310,36 @@ elif type_new not in app:
 app_path.write_text(app)
 print("Separated persisted event IDs from tool-call IDs so refresh can merge events without dropping tool starts.")
 
+
+
+# Normalize the supervisor review JSX to avoid the malformed nested ternary
+# in the packed upstream source.
+app_path = Path("/app/src/App.tsx")
+app = app_path.read_text()
+bad_review = '''                <div className="inspector-section"><div className="section-title"><span>SUPERVISOR REVIEW</span><span className="model-mini green">GLM</span></div>{latestReview ? <div className="review-card">{(latestReview.findings || []).map((finding, i) => <div className="finding" key={i}><CheckCircle2 size={13} />{finding}</div>)}{latestReview.next_instruction && <div className="next-instruction"><span>NEXT DIRECTIVE</span>{latestReview.next_instruction}</div>}</div> : <div className="inspector-empty"><Sparkles size={16} /><span>The reviewer will inspect progress after each execution cycle.</span></div>}</div>}'''
+good_review = '''                <div className="inspector-section">
+                  <div className="section-title"><span>SUPERVISOR REVIEW</span><span className="model-mini green">GLM</span></div>
+                  {latestReview ? (
+                    <div className="review-card">
+                      {(latestReview.findings || []).map((finding, i) => (
+                        <div className="finding" key={i}><CheckCircle2 size={13} />{finding}</div>
+                      ))}
+                      {latestReview.next_instruction && (
+                        <div className="next-instruction"><span>NEXT DIRECTIVE</span>{latestReview.next_instruction}</div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="inspector-empty"><Sparkles size={16} /><span>The reviewer will inspect progress after each execution cycle.</span></div>
+                  )}
+                </div>}'''
+if bad_review in app:
+    app = app.replace(bad_review, good_review, 1)
+elif 'Normalize the supervisor review JSX' not in app:
+    # The source line can differ in whitespace; target the exact section boundaries.
+    start = app.find('<div className="inspector-section"><div className="section-title"><span>SUPERVISOR REVIEW</span>')
+    end = app.find('<div className="inspector-section"><div className="section-title"><span>RUN DETAILS</span>', start)
+    if start < 0 or end < 0:
+        raise SystemExit("Could not locate supervisor review JSX block")
+    app = app[:start] + good_review + '\n                ' + app[end:]
+app_path.write_text(app)
+print("Normalized supervisor review JSX.")
