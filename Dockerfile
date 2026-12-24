@@ -43,7 +43,7 @@ for base, dirs, names in os.walk(root, followlinks=True):
     for name in sorted(names):
         path=os.path.join(base,name)
         rel=os.path.relpath(path,root).replace(os.sep,'/')
-        if name.startswith('.env') and name != '.env.example':
+        if name == 'package-lock.json' or (name.startswith('.env') and name != '.env.example'):
             continue
         if os.path.splitext(name)[1].lower() not in allowed and name not in {'.gitignore'}:
             continue
