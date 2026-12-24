@@ -236,6 +236,16 @@ if old_feed not in app:
     raise SystemExit("Could not find the separate tool-call feed renderer.")
 app = app.replace(old_feed, new_feed, 1)
 
+inspector_tools = '<div className="inspector-section"><div className="section-title"><span>TOOL CALLS</span>'
+inspector_next = '<div className="inspector-section"><div className="section-title"><span>SUPERVISOR REVIEW</span>'
+inspector_start = app.find(inspector_tools)
+if inspector_start >= 0:
+    inspector_end = app.find(inspector_next, inspector_start)
+    if inspector_end < 0:
+        raise SystemExit("Could not find the inspector section after tool calls.")
+    app = app[:inspector_start] + app[inspector_end:]
+
+
 refresh_marker = "  useEffect(() => {\n    bottomRef.current?.scrollIntoView"
 refresh_code = """  useEffect(() => {
     if (!authenticated || !currentRun || !conversationId || ['completed', 'failed', 'cancelled'].includes(currentRun.status)) return;
