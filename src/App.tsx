@@ -268,6 +268,7 @@ function App() {
     let socket: WebSocket | null = null;
     let reconnectTimer: number | undefined;
     let after = 0;
+    let terminal = false;
     const isFreshRun = freshRunRef.current === currentRun.id;
     freshRunRef.current = null;
     const applyEvent = (event: LiveEvent) => {
@@ -279,7 +280,7 @@ function App() {
       if (event.type === 'status' && event.status) {
         setCurrentRun(old => old ? { ...old, status: event.status as RunStatus } : old);
         if (['completed', 'failed', 'cancelled'].includes(event.status)) {
-          socket?.close(); loadMessages(currentRun.conversation_id).catch(() => undefined);
+          terminal = true; socket?.close(); loadMessages(currentRun.conversation_id).catch(() => undefined);
           loadRuns().catch(() => undefined); loadConversations().catch(() => undefined); loadTree().catch(() => undefined); setStreamingText('');
         }
       }
@@ -307,7 +308,7 @@ function App() {
         } catch { /* Ignore malformed frames. */ }
       };
       socket.onerror = () => setError('Live connection interrupted. Reconnecting…');
-      socket.onclose = () => { if (!cancelled && !['completed', 'failed', 'cancelled'].includes(currentRun.status)) reconnectTimer = window.setTimeout(() => { void connect(); }, 1500); };
+      socket.onclose = () => { if (!cancelled && !terminal && !['completed', 'failed', 'cancelled'].includes(currentRun.status)) reconnectTimer = window.setTimeout(() => { void connect(); }, 1500); };
     };
     void connect();
     return () => { cancelled = true; if (reconnectTimer) window.clearTimeout(reconnectTimer); socket?.close(); };
