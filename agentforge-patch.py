@@ -104,12 +104,12 @@ if ".tool-call-feed" not in css:
 css_path.write_text(css)
 print("Patched AgentForge: markdown rendering, visible tool calls, isolated mode sessions, and reliable New Chat.")
 
-
-agent_source = Path('/app/server/agent.js')
-if agent_source.exists():
-    lines = agent_source.read_text().splitlines()
-    for i, line in enumerate(lines):
-        if any(term in line for term in ('tool_calls', 'executeTool', 'streamCompletion', 'tool_call_id')):
-            print(f'AGENT_SOURCE {i+1}: ' + '\\n'.join(f'{j+1}: {lines[j]}' for j in range(max(0,i-5), min(len(lines),i+13))))
-
-print('AGENT_TOOL_LOOP: ' + '\\n'.join(f'{i+1}: {line}' for i, line in enumerate(agent_source.read_text().splitlines()[174:220], start=174)))
+agent_path = Path('/app/server/agent.js')
+agent = agent_path.read_text()
+old_tool_choice = "    params.tool_choice = 'auto';"
+new_tool_choice = "    params.tool_choice = 'auto';\n    params.parallel_tool_calls = true;"
+if agent.count(old_tool_choice) != 1:
+    raise SystemExit(f"parallel tool-call request flag: expected one match, found {agent.count(old_tool_choice)}")
+agent = agent.replace(old_tool_choice, new_tool_choice, 1)
+agent_path.write_text(agent)
+print("Enabled parallel_tool_calls for AgentForge model requests.")
