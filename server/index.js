@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   db, createConversation, appendMessage, getMessages, createRun, getRun,
-  listConversations, listRuns, emitEvent, listEvents, onRunEvent, getActiveRunForConversation,
+  listConversations, listRuns, emitEvent, listEvents, onRunEvent, onRunMessage, getActiveRunForConversation,
   getActivePersistentRuns
 } from './db.js';
 import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults } from './agent.js';
@@ -298,11 +298,13 @@ server.on('upgrade', (req, socket, head) => {
 });
 wss.on('connection', (ws) => {
   const subscriptions = new Set();
-  const unsubscribe = onRunEvent((event) => {
-    if (subscriptions.has(event.run_id) && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'event', event }));
-    }
+  const unsubscribeEvent = onRunEvent((event) => {
+    if (subscriptions.has(event.run_id) && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'event', event }));
   });
+  const unsubscribeMessage = onRunMessage((message) => {
+    if (subscriptions.has(message.run_id) && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'message', message }));
+  });
+  const unsubscribe = () => { unsubscribeEvent(); unsubscribeMessage(); };
   ws.on('message', async (raw) => {
     let message;
     try { message = JSON.parse(raw.toString()); } catch { ws.send(JSON.stringify({ type: 'error', error: 'Invalid WebSocket message.' })); return; }
