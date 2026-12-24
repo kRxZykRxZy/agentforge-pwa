@@ -22,8 +22,6 @@ RUN cat /tmp/agentforge-source.tar.bz2.b64.part* | base64 -d | tar -xj -C /app \
     && grep -qi 'rowid' /app/server/db.js \
     && sed -i 's/rowid/1/gi' /app/server/db.js \
     && python3 /tmp/agentforge-patch.py \
-    && echo '--- JSX CONTEXT ---' \
-    && nl -ba /app/src/App.tsx | sed -n '630,642p'
 
 COPY mobile.css /tmp/mobile.css
 
