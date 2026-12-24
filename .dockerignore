@@ -1,0 +1,11 @@
+.git
+node_modules
+dist
+coverage
+workspace
+data
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+!.env.example

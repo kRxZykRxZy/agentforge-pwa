@@ -4,13 +4,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "concurrently -k \"npm:runner:dev\" \"npm:server:dev\" \"npm:web:dev\"",
+    "dev": "concurrently -k \"npm:server:dev\" \"npm:web:dev\"",
     "server:dev": "node --watch server/index.js",
     "web:dev": "vite --host 0.0.0.0",
     "build": "vite build",
     "start": "node server/index.js",
-    "runner": "node server/runner.js",
-    "runner:dev": "node --watch server/runner.js",
     "test": "node --test",
     "check": "npm run typecheck && npm run test && npm run build",
     "typecheck": "tsc --noEmit"

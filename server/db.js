@@ -106,8 +106,8 @@ export function appendMessage({ conversationId, runId = null, role, content = ''
 
 export function getMessages(conversationId, limit = 80) {
   return db.prepare(`SELECT * FROM (
-    SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, 1 DESC LIMIT ?
-  ) ORDER BY created_at ASC, 1 ASC`).all(conversationId, limit).map((row) => ({
+    SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, id DESC LIMIT ?
+  ) ORDER BY created_at ASC, id ASC`).all(conversationId, limit).map((row) => ({
     ...row,
     metadata: row.metadata_json ? JSON.parse(row.metadata_json) : null
   }));
@@ -144,7 +144,7 @@ export function updateRun(id, fields) {
 export function emitEvent(runId, type, data = {}) {
   const result = db.prepare('INSERT INTO events (run_id, type, data_json, created_at) VALUES (?, ?, ?, ?)')
     .run(runId, type, JSON.stringify(data), now());
-  return Number(result.lastInsert1);
+  return Number(result.lastInsertRowid);
 }
 
 export function listEvents(runId, after = 0, limit = 500) {

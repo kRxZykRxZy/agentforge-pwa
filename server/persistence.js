@@ -1,10 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
 const endpoint = (process.env.SUPABASE_STATE_ENDPOINT || '').replace(/\/$/, '');
 const internalKey = process.env.AGENTFORGE_INTERNAL_KEY || '';
 const bucketReady = Boolean(endpoint && internalKey);
@@ -12,8 +8,6 @@ let activeDb = null;
 let dbTimer = null;
 let dbBusy = false;
 let dbAgain = false;
-let workspaceTimer = null;
-let workspaceBusy = false;
 
 async function remoteFile(kind, method = 'GET', body = undefined, contentType = 'application/octet-stream') {
   if (!bucketReady) return null;
@@ -82,57 +76,3 @@ export function scheduleDatabaseSnapshot(delay = 1200) {
   dbTimer.unref?.();
 }
 
-export async function restoreWorkspaceSnapshot() {
-  if (!bucketReady) return false;
-  const workspace = path.resolve(process.env.AGENT_WORKSPACE || '/workspace');
-  const archive = path.join(os.tmpdir(), `agentforge-workspace-${process.pid}.tar.gz`);
-  try {
-    const data = await remoteFile('workspace');
-    if (!data?.length) return false;
-    await fs.mkdir(workspace, { recursive: true });
-    await fs.writeFile(archive, data);
-    await execFileAsync('tar', ['-xzf', archive, '-C', workspace], { timeout: 120000 });
-    console.log(`Restored ${data.length} bytes of workspace files from Supabase Storage.`);
-    return true;
-  } catch (error) {
-    console.error('Could not restore workspace from Supabase:', error.message);
-    return false;
-  } finally {
-    await fs.rm(archive, { force: true }).catch(() => undefined);
-  }
-}
-
-async function uploadWorkspaceSnapshot() {
-  if (!bucketReady || workspaceBusy) return;
-  workspaceBusy = true;
-  const workspace = path.resolve(process.env.AGENT_WORKSPACE || '/workspace');
-  const archive = path.join(os.tmpdir(), `agentforge-workspace-${process.pid}.tar.gz`);
-  try {
-    await fs.mkdir(workspace, { recursive: true });
-    await execFileAsync('tar', [
-      '-czf', archive,
-      '--exclude=node_modules', '--exclude=.git', '--exclude=.cache', '--exclude=dist',
-      '--exclude=.env', '--exclude=.env.local', '--exclude=.env.production',
-      '-C', workspace, '.'
-    ], { timeout: 120000 });
-    const data = await fs.readFile(archive);
-    if (data.length > 40 * 1024 * 1024) throw new Error('Workspace archive exceeds 40 MB; remove generated/build files before syncing.');
-    await remoteFile('workspace', 'PUT', data);
-  } catch (error) {
-    console.error('Supabase workspace snapshot failed:', error.message);
-  } finally {
-    await fs.rm(archive, { force: true }).catch(() => undefined);
-    workspaceBusy = false;
-  }
-}
-
-export function startWorkspacePersistence() {
-  if (!bucketReady) return;
-  const interval = setInterval(() => { void uploadWorkspaceSnapshot(); }, 30000);
-  interval.unref?.();
-  workspaceTimer = interval;
-  const shutdown = () => { void uploadWorkspaceSnapshot(); void uploadDatabaseSnapshot(); };
-  process.once('SIGTERM', shutdown);
-  process.once('SIGINT', shutdown);
-  void uploadWorkspaceSnapshot();
-}

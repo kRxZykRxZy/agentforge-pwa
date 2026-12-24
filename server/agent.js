@@ -525,6 +525,7 @@ export function restartPersistentRuns(getActivePersistentRuns) {
       emitEvent(run.id, 'complete', { reason: 'Deadline passed while the service was offline.' });
     } else if (run.status === 'paused') {
       monitorPausedDeadline(run.id);
+      void pauseConversationSandbox(run.conversation_id).catch((error) => console.warn('Could not pause recovered Daytona workspace:', error?.message || error));
       emitEvent(run.id, 'recovered', { message: 'Paused persistent run restored; its original deadline remains in effect.' });
     } else {
       emitEvent(run.id, 'recovered', { message: 'Persistent run resumed after backend restart.' });
