@@ -17,8 +17,8 @@ WORKDIR /app
 COPY agentforge-source.tar.bz2.b64.part* /tmp/
 RUN cat /tmp/agentforge-source.tar.bz2.b64.part* | base64 -d | tar -xj -C /app \
     && rm /tmp/agentforge-source.tar.bz2.b64.part* \
-    && grep -q 'ORDER BY rowid' /app/server/db.js \
-    && sed -i 's/ORDER BY rowid/ORDER BY 1/g' /app/server/db.js
+    && grep -qi 'rowid' /app/server/db.js \
+    && sed -i 's/rowid/1/gi' /app/server/db.js
 COPY mobile.css /tmp/mobile.css
 
 RUN npm install --include=dev \
