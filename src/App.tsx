@@ -32,6 +32,7 @@ type StatusInfo = {
   requiresAuth: boolean; authenticated: boolean; apiKeyReady: boolean; providerBaseUrl: string;
   defaults: { chat: string; agent: string; persistentExecutor: string; persistentReviewer: string };
   maxPersistentHours: number;
+  daytonaReady: boolean;
 };
 
 const jsonFetch = async <T,>(url: string, init: RequestInit = {}): Promise<T> => {
@@ -173,14 +174,20 @@ function App() {
   }, []);
 
   const loadTree = useCallback(async () => {
+    if (!conversationId) {
+      setTree([]);
+      setRunnerState('offline');
+      return;
+    }
     try {
-      const result = await jsonFetch<{ entries: TreeEntry[] }>('/api/workspace/tree');
+      const result = await jsonFetch<{ entries: TreeEntry[] }>(`/api/workspace/tree?conversationId=${encodeURIComponent(conversationId)}`);
       setTree(result.entries || []);
       setRunnerState('online');
     } catch {
+      setTree([]);
       setRunnerState('offline');
     }
-  }, []);
+  }, [conversationId]);
 
   useEffect(() => {
     const handleInstall = (event: Event) => {
@@ -404,7 +411,8 @@ function App() {
   const openFile = async (entry: TreeEntry) => {
     setSelectedFile(entry.path); setFileLoading(true);
     try {
-      const result = await jsonFetch<{ content: string }>(`/api/workspace/file?path=${encodeURIComponent(entry.path)}`);
+      if (!conversationId) throw new Error('Select an Agent or Persistent conversation first.');
+      const result = await jsonFetch<{ content: string }>(`/api/workspace/file?conversationId=${encodeURIComponent(conversationId)}&path=${encodeURIComponent(entry.path)}`);
       setFileContent(result.content); setView('files');
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not open file.'); }
     finally { setFileLoading(false); }
@@ -505,7 +513,7 @@ function App() {
           <div className="recent-list">{conversations.map(conversation => <button key={conversation.id} className={`recent-item ${conversationId === conversation.id ? 'active' : ''}`} onClick={() => openConversation(conversation)}><span className={`recent-mode ${conversation.mode}`}>{conversation.mode === 'chat' ? <MessageSquare size={13} /> : conversation.mode === 'agent' ? <Bot size={13} /> : <Clock3 size={13} />}</span><span className="recent-title">{conversation.title}</span></button>)}{!conversations.length && <div className="recent-empty">Your conversations will show here.</div>}</div>
         </div>
         <div className="sidebar-bottom">
-          <div className="workspace-health"><span className={`health-dot ${runnerState}`} /><div><strong>Runner {runnerState === 'checking' ? 'checking' : runnerState}</strong><small>Docker workspace</small></div><MoreHorizontal size={16} /></div>
+          <div className="workspace-health"><span className={`health-dot ${runnerState}`} /><div><strong>Daytona {runnerState === 'checking' ? 'checking' : runnerState}</strong><small>Persistent sandbox</small></div><MoreHorizontal size={16} /></div>
           <div className="provider-mini"><span className={`health-dot ${status?.apiKeyReady ? 'online' : 'offline'}`} /><div><strong>FreeInference</strong><small>{status?.apiKeyReady ? 'API key configured' : 'API key missing'}</small></div><a href="https://doc.freeinference.org/quickstart" target="_blank" rel="noreferrer" aria-label="FreeInference quickstart"><ArrowUpRight size={15} /></a></div>
           <button className="profile-row" onClick={logout}><div className="avatar">AF</div><div><strong>Workspace admin</strong><small>Local instance</small></div><MoreHorizontal size={17} /></button>
         </div>
