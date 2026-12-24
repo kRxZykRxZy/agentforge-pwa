@@ -201,7 +201,11 @@ new_pairing = "const pending = [...items].reverse().find(item => !item.paired &&
 if old_pairing in app:
     app = app.replace(old_pairing, new_pairing, 1)
 
-timeline_marker = "  const onPromptKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {"
+pair_start = app.find("  const toolCallPairs = toolEvents.reduce")
+pair_end = app.find("\n  }, []);", pair_start)
+if pair_start < 0 or pair_end < 0:
+    raise SystemExit("Could not locate toolCallPairs declaration for chronological timeline insertion.")
+pair_end += len("\n  }, []);")
 timeline_code = """  const chatTimeline = [
     ...messages.filter(message => message.role !== 'tool').map(message => ({
       kind: 'message' as const,
@@ -221,9 +225,7 @@ timeline_code = """  const chatTimeline = [
 
 """
 if "const chatTimeline = [" not in app:
-    if app.count(timeline_marker) != 1:
-        raise SystemExit("Could not find chat timeline insertion point.")
-    app = app.replace(timeline_marker, timeline_code + timeline_marker, 1)
+    app = app[:pair_end] + "\n\n" + timeline_code + app[pair_end:]
 
 old_feed = """{toolCallPairs.length > 0 && <div className="tool-call-feed"><div className="tool-feed-label">TOOL CALLS</div>{toolCallPairs.map(({ event, paired }, index) => <ToolEvent key={index} event={event} paired={paired} />)}</div>}
                     {messages.map(message => <MessageBubble key={message.id} message={message} />)}"""
@@ -248,7 +250,7 @@ refresh_code = """  useEffect(() => {
         setEvents(old => {
           const merged = new Map<string, LiveEvent>();
           for (const event of [...old, ...history.events]) {
-            if (event.id !== undefined) merged.set(String(event.id), event);
+            if (event.event_id !== undefined) merged.set(String(event.event_id), event);
           }
           return [...merged.values()].sort((a, b) => Number(a.id) - Number(b.id)).slice(-400);
         });
@@ -268,5 +270,33 @@ if "const refreshLatest = async () =>" not in app:
     if app.count(refresh_marker) != 1:
         raise SystemExit("Could not find auto-refresh insertion point.")
     app = app.replace(refresh_marker, refresh_code + refresh_marker, 1)
+
 app_path.write_text(app)
 print("Moved tool calls into chronological chat order and added a 2.5-second recovery refresh for events, run state and messages.")
+
+# Give persisted events a stable database identity separate from the model's tool-call ID.
+index_path = Path("/app/server/index.js")
+index_source = index_path.read_text()
+old_history = "const events = rows.map(({ id, type, data_json, created_at }) => ({ id, type, ...JSON.parse(data_json), created_at }));"
+new_history = "const events = rows.map(({ id, type, data_json, created_at }) => ({ event_id: id, type, ...JSON.parse(data_json), created_at }));"
+if old_history in index_source:
+    index_source = index_source.replace(old_history, new_history, 1)
+elif new_history not in index_source:
+    raise SystemExit("Could not patch persisted event history identity.")
+old_stream = "JSON.stringify({ id: event.id, type: event.type, ...JSON.parse(event.data_json), created_at: event.created_at })"
+new_stream = "JSON.stringify({ event_id: event.id, type: event.type, ...JSON.parse(event.data_json), created_at: event.created_at })"
+if old_stream in index_source:
+    index_source = index_source.replace(old_stream, new_stream, 1)
+elif new_stream not in index_source:
+    raise SystemExit("Could not patch live event identity.")
+index_path.write_text(index_source)
+
+type_line = "  id?: number | string; type: string; created_at?: string;"
+type_new = "  id?: number | string; event_id?: number; type: string; created_at?: string;"
+if type_line in app:
+    app = app.replace(type_line, type_new, 1)
+elif type_new not in app:
+    raise SystemExit("Could not add event_id to LiveEvent type.")
+app_path.write_text(app)
+print("Separated persisted event IDs from tool-call IDs so refresh can merge events without dropping tool starts.")
+
