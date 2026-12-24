@@ -21,7 +21,7 @@ RUN cat /tmp/agentforge-source.tar.bz2.b64.part* | base64 -d | tar -xj -C /app \
     && rm /tmp/agentforge-source.tar.bz2.b64.part* \
     && grep -qi 'rowid' /app/server/db.js \
     && sed -i 's/rowid/1/gi' /app/server/db.js \
-    && python3 /tmp/agentforge-patch.py
+    && python3 /tmp/agentforge-patch.py \
     && echo '--- HOMEMADE INSPECTION: tools.js ---' \
     && sed -n '1,320p' /app/server/tools.js \
     && echo '--- HOMEMADE INSPECTION: runner.js ---' \
