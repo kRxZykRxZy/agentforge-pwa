@@ -6,8 +6,8 @@ const IMAGE_NAME = 'agentforge-node22-bookworm';
 const IMAGE_REF = 'node:22-bookworm-slim';
 const WORKSPACE = '/workspace';
 const SANDBOX_RESOURCES = {
-  cpu: 1,
-  cpuMax: 1,
+  cpu: 2,
+  cpuMax: 2,
   memoryMib: 4096,
   memoryMaxMib: 4096,
   diskMib: 20480,
@@ -67,10 +67,8 @@ function safeWorkspacePath(input = '.') {
 }
 
 async function ensureSandboxReady(sandbox) {
-  if (sandbox.state === 'paused') {
-    await sandbox.resume({ timeoutSeconds: 120 });
-  } else if (sandbox.state === 'stopped') {
-    await sandbox.start({ timeoutSeconds: 120 });
+  if (sandbox.state === 'paused' || sandbox.state === 'stopped') {
+    await sandbox.start(180);
   } else if (sandbox.state !== 'started') {
     await sandbox.wait({ until: 'started', timeoutSeconds: 120 });
   }
@@ -257,8 +255,8 @@ export async function pauseConversationSandbox(conversationId) {
     let sandbox = contexts.get(conversationId)?.sandbox || null;
     if (!sandbox) sandbox = await getClient().v2.get(row.daytona_sandbox_id);
     if (sandbox.state !== 'started' && sandbox.state !== 'paused') await sandbox.refreshData();
-    if (sandbox.state === 'started') await sandbox.pause({ timeoutSeconds: 120 });
-    return { paused: sandbox.state === 'paused', state: sandbox.state };
+    if (sandbox.state === 'started') await sandbox.stop(120);
+    return { paused: sandbox.state === 'stopped', state: sandbox.state };
   });
 }
 
@@ -278,4 +276,41 @@ export async function terminateConversationCommands(conversationId) {
   }
   setConversationSandbox(conversationId, environment.sandbox.id, null);
   contexts.delete(conversationId);
+}
+
+
+export async function listManagedEnvironments() {
+  const daytona = getClient();
+  const linked = new Map(db.prepare('SELECT id, title, mode, daytona_sandbox_id, updated_at FROM conversations WHERE daytona_sandbox_id IS NOT NULL').all()
+    .map((row) => [row.daytona_sandbox_id, row]));
+  const environments = [];
+  for await (const sandbox of daytona.v2.list({})) {
+    const name = String(sandbox.name || '');
+    if (!name.startsWith('agentforge-')) continue;
+    const conversation = linked.get(sandbox.id) || null;
+    environments.push({
+      id: sandbox.id,
+      name,
+      state: sandbox.state || 'unknown',
+      createdAt: sandbox.createdAt || sandbox.created_at || null,
+      updatedAt: sandbox.updatedAt || sandbox.updated_at || null,
+      conversationId: conversation?.id || null,
+      conversationTitle: conversation?.title || null,
+      mode: conversation?.mode || null,
+      managed: Boolean(conversation)
+    });
+  }
+  return environments.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+}
+
+export async function deleteManagedEnvironment(sandboxId) {
+  const linked = db.prepare('SELECT id FROM conversations WHERE daytona_sandbox_id = ?').get(sandboxId);
+  if (!linked) throw new Error('This sandbox is not linked to an AgentForge conversation.');
+  const active = db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND status IN ('queued', 'running', 'paused') LIMIT 1").get(linked.id);
+  if (active) throw new Error('Stop the active run before deleting its environment.');
+  const sandbox = await getClient().v2.get(sandboxId);
+  await sandbox.delete(120, true);
+  contexts.delete(linked.id);
+  setConversationSandbox(linked.id, null, null);
+  return { deleted: true, sandboxId };
 }
