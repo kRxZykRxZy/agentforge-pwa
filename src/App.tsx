@@ -302,8 +302,9 @@ function App() {
       socket = new WebSocket(protocol + '//' + window.location.host + '/ws'); streamRef.current = socket;
       socket.onopen = () => socket?.send(JSON.stringify({ type: 'subscribe', runId: currentRun.id, after }));
       socket.onmessage = message => {
-        try { const packet = JSON.parse(String(message.data)) as { type: string; event?: LiveEvent; error?: string };
+        try { const packet = JSON.parse(String(message.data)) as { type: string; event?: LiveEvent; message?: Message; error?: string };
           if (packet.type === 'event' && packet.event) applyEvent(packet.event);
+          if (packet.type === 'message' && packet.message && ['user', 'assistant'].includes(packet.message.role)) loadMessages(currentRun.conversation_id).catch(() => undefined);
           if (packet.type === 'error') setError(packet.error || 'WebSocket error.');
         } catch { /* Ignore malformed frames. */ }
       };
