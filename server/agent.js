@@ -16,6 +16,7 @@ const subagentToolLimit = 12;
 const reviewIntervalSeconds = Number.isFinite(configuredReviewInterval) ? Math.max(5, Math.floor(configuredReviewInterval)) : 30;
 const maxPersistentHours = Number.isFinite(configuredMaxPersistentHours) ? Math.max(1, Math.min(24, Math.floor(configuredMaxPersistentHours))) : 24;
 const activeRuns = new Map();
+const subagentCounts = new Map();
 const pausedDeadlineTimers = new Map();
 
 function getClient() {
@@ -233,7 +234,7 @@ async function executeAgentTurn(run, signal, cycle = 1) {
   if (!(await waitWhilePaused(run.id, signal))) return;
   const environment = await getConversationEnvironment(run.conversation_id);
   let toolCallCount = 0;
-  let subagentCount = 0;
+  let subagentCount = subagentCounts.get(run.id) || 0;
   for (let step = 0; step < maxToolCalls; step += 1) {
     if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return;
     if (!(await waitWhilePaused(run.id, signal))) return;
@@ -293,6 +294,7 @@ async function executeAgentTurn(run, signal, cycle = 1) {
           const requestedModel = args.model ? String(args.model).trim() : model;
           if (!/^[a-zA-Z0-9._:/-]+$/.test(requestedModel) || requestedModel.length > 160) throw new Error('Invalid subagent model ID.');
           subagentCount += 1;
+          subagentCounts.set(run.id, subagentCount);
           output = await runSubagent(run, task, requestedModel, signal, environment, call.id);
         } else {
           output = await executeTool(toolName, args, signal, (chunk) => emitEvent(run.id, 'tool_output', { id: call.id, name: toolName, ...chunk }), environment);
@@ -472,6 +474,7 @@ async function performRun(run, signal) {
       } catch (error) {
         emitEvent(run.id, 'sandbox_pause_error', { message: error instanceof Error ? error.message : 'Could not pause Daytona workspace.' });
       }
+      subagentCounts.delete(run.id);
     }
   }
 }

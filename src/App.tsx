@@ -619,7 +619,7 @@ function App() {
                   <textarea ref={promptRef} rows={2} value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={onPromptKeyDown} placeholder={mode === 'chat' ? 'Ask anything…' : mode === 'agent' ? 'Describe what you want the agent to build or do…' : runLive ? 'Send a follow-up instruction to the persistent agent…' : 'Set a goal for the persistent agent…'} disabled={!status?.apiKeyReady} />
                   <div className="composer-footer"><div className="composer-meta"><span className="model-tag"><Cpu size={13} /> {currentModel}</span>{mode === 'agent' && <span><Wrench size={12} /> Tools enabled</span>}{mode === 'persistent' && <span><Gauge size={12} /> Two-model loop</span>}</div><div className="composer-actions"><span className="keyboard-hint">↵ to send · Shift + ↵ for new line</span><button className="send-button" disabled={!prompt.trim() || !status?.apiKeyReady}><Send size={15} /></button></div></div>
                 </form>
-                <div className="composer-disclaimer">{mode === 'chat' ? 'Chat mode does not access your workspace or execute tools.' : 'Shell commands execute inside the isolated Docker runner, not on your host machine.'} FreeInference may log prompts and responses for research; do not submit secrets. <a href="https://doc.freeinference.org/models" target="_blank" rel="noreferrer">Model info <ArrowUpRight size={11} /></a></div>
+                <div className="composer-disclaimer">{mode === 'chat' ? 'Chat mode does not access your workspace or execute tools.' : 'Shell commands execute inside your persistent Daytona sandbox, not on your host machine.'} FreeInference may log prompts and responses for research; do not submit secrets. <a href="https://doc.freeinference.org/models" target="_blank" rel="noreferrer">Model info <ArrowUpRight size={11} /></a></div>
               </div>
             </section>
 
@@ -645,7 +645,7 @@ function App() {
                 </div>
                 <div className="inspector-section"><div className="section-title"><span>RUN DETAILS</span></div><div className="detail-list"><div><span>Run ID</span><code>{currentRun.id.slice(0, 8)}</code></div><div><span>Started</span><strong>{fmtTime(currentRun.started_at || currentRun.created_at)}</strong></div><div><span>Deadline</span><strong>{currentRun.expires_at ? new Date(currentRun.expires_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '—'}</strong></div><div><span>Mode</span><strong className="capitalize">{currentRun.mode}</strong></div></div></div>
               </> : <div className="inspector-zero"><div className="empty-icon"><Activity size={22} /></div><strong>Nothing running</strong><p>Start a chat or agent task to see live execution details.</p></div>}
-              <div className="inspector-footer"><ShieldCheck size={14} /><span>Provider key stays on the backend. Runner is isolated from the web service.</span></div>
+              <div className="inspector-footer"><ShieldCheck size={14} /><span>Provider key stays on the backend. Daytona sandboxes are isolated from the web service.</span></div>
             </aside>
           </div>
         )}
@@ -666,7 +666,7 @@ function ToolEvent({ event, paired, streamedOutput }: { event: LiveEvent; paired
   const [expanded, setExpanded] = useState(false);
   const args = typeof event.arguments === 'string' ? event.arguments : JSON.stringify(event.arguments ?? {}, null, 2);
   return <div className={`tool-event ${paired ? (paired.success ? 'success' : 'failure') : 'pending'}`}>
-    <button className="tool-event-head" onClick={() => setExpanded(open => !open)}><span className="tool-event-icon"><Terminal size={13} /></span><span className="tool-event-name">{event.name}</span>{paired ? paired.success ? <Check size={13} /> : <X size={13} /> : <LoaderCircle className="spin" size={13} />}<ChevronDown size={13} className={expanded ? 'rotate' : ''} /></button>
+    <button className="tool-event-head" onClick={() => setExpanded(open => !open)}><span className="tool-event-icon"><Terminal size={13} /></span><span className="tool-event-name">{event.name}</span>{event.subagent_id && <small className="tool-event-subagent">SUBAGENT</small>}{paired ? paired.success ? <Check size={13} /> : <X size={13} /> : <LoaderCircle className="spin" size={13} />}<ChevronDown size={13} className={expanded ? 'rotate' : ''} /></button>
     {expanded && <div className="tool-event-body"><span>JSON ARGUMENTS</span><pre>{args}</pre>{streamedOutput && <><span>LIVE OUTPUT</span><pre>{streamedOutput}</pre></>}{paired?.output && <><span>RESULT {paired.duration_ms ? `· ${paired.duration_ms} ms` : ''}</span><pre>{(() => { try { const result = JSON.parse(paired.output); return typeof result.exit_code === 'number' ? `Exit code: ${result.exit_code}${result.timed_out ? ' · timed out' : ''}${result.signal ? ` · signal ${result.signal}` : ''}` : paired.output; } catch { return paired.output; } })()}</pre></>}</div>}
   </div>;
 }
