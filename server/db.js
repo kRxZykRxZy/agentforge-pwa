@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS context_compactions (
   through_seq INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS encrypted_secrets (name TEXT PRIMARY KEY, ciphertext TEXT NOT NULL, iv TEXT NOT NULL, tag TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS mcp_servers (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, headers_json TEXT NOT NULL DEFAULT '{}',
   enabled INTEGER NOT NULL DEFAULT 1, last_status TEXT, last_tools_json TEXT, last_tested_at TEXT,

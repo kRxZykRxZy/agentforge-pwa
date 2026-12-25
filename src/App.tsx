@@ -7,14 +7,14 @@ import {
   Clock3, Code2, Cpu, FileCode2, FileText, Folder, FolderOpen, Gauge, LoaderCircle,
   Bell, BellRing, ListChecks, LockKeyhole, MessageSquare, Server, Trash2,
   Pause, Play, Plus, RefreshCw, Send, Settings2, ShieldCheck, Sparkles,
-  Square, Terminal, Wrench, X, Zap, Search, Star, ArrowLeft, CheckCheck, Settings, MessageSquarePlus, MoreVertical, Eye, Brain, Github, KeyRound, PlugZap, BarChart3
+  Square, Terminal, Wrench, X, Zap, Search, Star, ArrowLeft, CheckCheck, Settings, MessageSquarePlus, MoreVertical, Eye, Brain, Github, KeyRound, PlugZap, BarChart3, Database, Cloud, Rocket
 } from 'lucide-react';
 
 type Mode = 'chat' | 'agent' | 'persistent';
 type View = 'workspace' | 'tools' | 'environments' | 'settings';
-type ToolTab = 'tools' | 'files' | 'terminal' | 'preview' | 'usage' | 'memory' | 'github' | 'secrets' | 'mcps';
+type ToolTab = 'tools' | 'files' | 'terminal' | 'preview' | 'usage' | 'memory' | 'github' | 'supabase' | 'cloudflare' | 'render' | 'secrets' | 'mcps';
 type ToolInfo = { name: string; description: string; parameters: string[]; required: string[] };
-type SecretInfo = { name: string; label: string; configured: boolean };
+type SecretInfo = { name: string; label: string; configured: boolean; source?: string | null; masked?: string | null };
 type McpServer = { id: string; name: string; url: string; enabled: boolean; headerNames: string[]; last_status?: string | null; last_tested_at?: string | null; tools: Array<{name:string;description:string}> };
 type ChatFilter = 'all' | 'running' | 'persistent' | 'favourites';
 type RunStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'awaiting_approval';
@@ -179,6 +179,9 @@ function App() {
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [mcpName, setMcpName] = useState(''); const [mcpUrl, setMcpUrl] = useState(''); const [mcpHeaders, setMcpHeaders] = useState('{}');
   const [mcpBusy, setMcpBusy] = useState<string | null>(null);
+  const [secretName, setSecretName] = useState('GITHUB_TOKEN'); const [secretValue, setSecretValue] = useState('');
+  const [integrationOutput, setIntegrationOutput] = useState(''); const [integrationBusy, setIntegrationBusy] = useState(false);
+  const [integrationTarget, setIntegrationTarget] = useState(''); const [integrationEnvName, setIntegrationEnvName] = useState(''); const [integrationEnvValue, setIntegrationEnvValue] = useState('');
   const [deleteModal, setDeleteModal] = useState<{ title: string; body: string; confirmLabel: string; action: () => Promise<void> } | null>(null);
   const [lastSeen, setLastSeen] = useState<Record<string, string>>(() => { try { return JSON.parse(localStorage.getItem('agentforge:lastSeen') || '{}'); } catch { return {}; } });
   const streamRef = useRef<WebSocket | null>(null);
@@ -257,6 +260,9 @@ function App() {
       setToolCatalog(toolsResult.tools); setSecretInfos(toolsResult.secrets); setMcpServers(mcpResult.servers);
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not load tools.'); }
   }, []);
+  const saveSecret = async () => { try { const r=await jsonFetch<{secrets:SecretInfo[]}>('/api/integrations/secrets',{method:'POST',body:JSON.stringify({name:secretName,value:secretValue})}); setSecretInfos(r.secrets); setSecretValue(''); } catch(e){ setError(e instanceof Error?e.message:'Could not save secret.'); } };
+  const deleteSecret = async (name:string) => { try { const r=await jsonFetch<{secrets:SecretInfo[]}>('/api/integrations/secrets/'+encodeURIComponent(name),{method:'DELETE'}); setSecretInfos(r.secrets); } catch(e){ setError(e instanceof Error?e.message:'Could not delete secret.'); } };
+  const runIntegration = async (provider:string, action:string, params:Record<string,unknown>={}) => { setIntegrationBusy(true); setIntegrationOutput(provider+' '+action+'…'); try { const r=await jsonFetch<{result:unknown}>('/api/integrations/'+provider+'/action',{method:'POST',body:JSON.stringify({action,params})}); setIntegrationOutput(JSON.stringify(r.result,null,2).slice(0,30000)); } catch(e){ setIntegrationOutput(e instanceof Error?e.message:'Integration failed.'); } finally{setIntegrationBusy(false);} };
   const runTerminal = async (command = terminalCommand) => {
     if (!conversationId) { setError('Select an Agent or Persistent chat first.'); return; }
     setTerminalRunning(true); setTerminalOutput('$ ' + command + '\n');
@@ -856,7 +862,7 @@ function App() {
         ) : view === 'tools' ? (
           <section className="tools-page">
             <div className="tools-subtabs" role="tablist" aria-label="Tools sections">
-              {([['tools','Tools',Wrench],['files','Files',Folder],['terminal','Terminal',Terminal],['preview','Preview',Eye],['usage','Usage',BarChart3],['memory','Memory/Skills',Brain],['github','GitHub',Github],['secrets','Secrets',KeyRound],['mcps','MCPs',PlugZap]] as Array<[ToolTab,string,typeof Wrench]>).map(([key,label,Icon]) => (
+              {([['tools','Tools',Wrench],['files','Files',Folder],['terminal','Terminal',Terminal],['preview','Preview',Eye],['usage','Usage',BarChart3],['memory','Memory/Skills',Brain],['github','GitHub',Github],['supabase','Supabase',Database],['cloudflare','Cloudflare',Cloud],['render','Render',Rocket],['secrets','Secrets',KeyRound],['mcps','MCPs',PlugZap]] as Array<[ToolTab,string,typeof Wrench]>).map(([key,label,Icon]) => (
                 <button key={key} role="tab" aria-selected={toolTab===key} className={toolTab===key?'active':''} onClick={() => { setToolTab(key); if (key==='files') loadTree(); if (key==='usage') { loadRuns().catch(()=>undefined); if (conversationId) loadContextUsage(conversationId); } }}>{<Icon size={15} />}{label}</button>
               ))}
             </div>
@@ -912,11 +918,41 @@ function App() {
               {!memoryItems.length && <div className="empty-state"><Brain size={25} /><h3>No memory/skills yet</h3></div>}
             </div>}
             {toolTab === 'github' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">GITHUB / GIT</div><h1>GitHub</h1><p>Inspect the current sandbox repository.</p></div></div>
+              <form className="memory-form" onSubmit={e=>{e.preventDefault();saveSecret();}}><select value={secretName} onChange={e=>setSecretName(e.target.value)}><option>GITHUB_TOKEN</option></select><input type="password" value={secretValue} onChange={e=>setSecretValue(e.target.value)} placeholder="GitHub token (encrypted, never shown)" /><button className="primary-button">Save encrypted</button></form>
+              <div className="terminal-form"><input value={integrationTarget} onChange={e=>setIntegrationTarget(e.target.value)} placeholder="owner/repo" /></div>
+              <div className="terminal-quick">{[['Test','test',{}],['Repos','list_repos',{}],['PRs','list_prs',{repo:integrationTarget}],['CI','list_ci',{repo:integrationTarget}]].map(([label,action,params])=><button key={label as string} className="secondary-button" disabled={integrationBusy} onClick={()=>runIntegration('github',action as string,params as Record<string,unknown>)}>{label as string}</button>)}</div>
+              <pre className="terminal-output">{integrationOutput || 'GitHub API output'}</pre>
               <div className="terminal-quick">{[['Status','git status --short --branch'],['Diff','git diff --stat && git diff'],['Log','git log -10 --oneline --decorate'],['Remotes','git remote -v'],['Branches','git branch -a']].map(([label,cmd])=><button key={label} className="secondary-button" onClick={()=>runTerminal(cmd)} disabled={terminalRunning}>{label}</button>)}</div>
               <pre className="terminal-output">{terminalOutput || 'Run a Git check in the current chat sandbox.'}</pre>
             </div>}
-            {toolTab === 'secrets' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">SECRETS</div><h1>Secrets</h1><p>Configured/missing only. Values are never shown; set them in Render envs.</p></div><button className="secondary-button" onClick={loadToolsPage}><RefreshCw size={15} /> Refresh</button></div>
-              <div className="wa-settings-list">{secretInfos.map(secret=><div className="wa-setting" key={secret.name}><div><strong>{secret.label}</strong><small>{secret.name}</small></div><span className={`status-pill ${secret.configured?'completed':'failed'}`}><i />{secret.configured?'configured':'missing'}</span></div>)}</div>
+
+            {(['supabase','cloudflare','render'] as ToolTab[]).includes(toolTab) && (()=>{ const provider=toolTab; const title=provider==='supabase'?'Supabase':provider==='cloudflare'?'Cloudflare Pages':'Render';
+              const secretOptions=provider==='supabase'?['SUPABASE_ACCESS_TOKEN','SUPABASE_PROJECT_REF']:provider==='cloudflare'?['CLOUDFLARE_API_TOKEN','CLOUDFLARE_ACCOUNT_ID']:['RENDER_API_KEY'];
+              const targetLabel=provider==='supabase'?'Project ref':provider==='cloudflare'?'Pages project name':'Render service ID';
+              const targetParams=provider==='supabase'?{project_ref:integrationTarget}:provider==='cloudflare'?{project:integrationTarget}:{service_id:integrationTarget};
+              const actions: Array<[string,string,Record<string,unknown>]> = provider==='supabase'
+                ? [['Test / Projects','test',{}],['Functions','list_functions',targetParams],['Logs','logs',targetParams],['List secrets','list_secrets',targetParams]]
+                : provider==='cloudflare'
+                ? [['Test','test',{}],['Accounts','list_accounts',{}],['Projects','list_projects',{}],['Deployments','list_deployments',targetParams],['Deploy','deploy',targetParams],['List env','list_env',targetParams]]
+                : [['Test / Services','test',{}],['Deploys','list_deploys',targetParams],['Deploy','deploy',targetParams],['Logs','logs',targetParams],['List env','list_env',targetParams]];
+              return <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">INTEGRATION</div><h1>{title}</h1><p>Connect, test, list, deploy, logs and env management. Credentials encrypted in Supabase state.</p></div><button className="secondary-button" onClick={loadToolsPage}><RefreshCw size={15} /> Refresh</button></div>
+              <form className="memory-form" onSubmit={e=>{e.preventDefault();saveSecret();}}><select value={secretName} onChange={e=>setSecretName(e.target.value)}>{secretOptions.map(n=><option key={n}>{n}</option>)}</select><input type="password" value={secretValue} onChange={e=>setSecretValue(e.target.value)} placeholder="Credential value (encrypted, never shown)" /><button className="primary-button">Save encrypted</button></form>
+              <div className="terminal-form"><input value={integrationTarget} onChange={e=>setIntegrationTarget(e.target.value)} placeholder={targetLabel} /></div>
+              <div className="terminal-quick">{actions.map(([label,action,params])=><button key={label} className="secondary-button" disabled={integrationBusy} onClick={()=>runIntegration(provider,action,params)}>{label}</button>)}</div>
+              <form className="memory-form" onSubmit={e=>{e.preventDefault();runIntegration(provider,provider==='supabase'?'set_secret':'set_env',{...targetParams,name:integrationEnvName,value:integrationEnvValue});setIntegrationEnvValue('');}}>
+                <input value={integrationEnvName} onChange={e=>setIntegrationEnvName(e.target.value)} placeholder="ENV_NAME" required />
+                <input type="password" value={integrationEnvValue} onChange={e=>setIntegrationEnvValue(e.target.value)} placeholder="Env value" required />
+                <button className="primary-button" disabled={integrationBusy}>Set env / secret</button>
+              </form>
+              <pre className="terminal-output">{integrationOutput || title+' output'}</pre></div>; })()}
+            {toolTab === 'secrets' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">SECRETS</div><h1>Secrets</h1><p>Saved encrypted in Supabase state, loaded at startup. Values masked, never returned.</p></div><button className="secondary-button" onClick={loadToolsPage}><RefreshCw size={15} /> Refresh</button></div>
+              <form className="memory-form" onSubmit={e=>{e.preventDefault();saveSecret();}}>
+                <select value={secretName} onChange={e=>setSecretName(e.target.value)}>{['SUPABASE_ACCESS_TOKEN','SUPABASE_PROJECT_REF','CLOUDFLARE_API_TOKEN','CLOUDFLARE_ACCOUNT_ID','RENDER_API_KEY','GITHUB_TOKEN','FREEINFERENCE_API_KEY','DAYTONA_API_KEY'].map(n=><option key={n}>{n}</option>)}</select>
+                <input value={secretName} onChange={e=>setSecretName(e.target.value.toUpperCase())} placeholder="ENV_NAME" />
+                <input type="password" value={secretValue} onChange={e=>setSecretValue(e.target.value)} placeholder="Secret value" required />
+                <button className="primary-button">Save encrypted</button>
+              </form>
+              <div className="wa-settings-list">{secretInfos.map(secret=><div className="wa-setting" key={secret.name}><div><strong>{secret.label}</strong><small>{secret.name}</small></div><span className={`status-pill ${secret.configured?'completed':'failed'}`}><i />{secret.configured?(secret.masked||'configured')+' · '+(secret.source||''):'missing'}</span>{secret.source==='encrypted' && <button className="danger-button" onClick={()=>deleteSecret(secret.name)}>Delete</button>}</div>)}</div>
             </div>}
             {toolTab === 'mcps' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">MODEL CONTEXT PROTOCOL</div><h1>MCPs</h1><p>Connect HTTP MCP servers, enable/disable and test tools/list.</p></div><button className="secondary-button" onClick={loadToolsPage}><RefreshCw size={15} /> Refresh</button></div>
               <form className="memory-form" onSubmit={e=>{e.preventDefault();addMcpServer();}}>

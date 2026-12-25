@@ -19,6 +19,8 @@ import { aggregateUsage } from './features.js';
 import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment, checkDaytonaAuth, getSandboxResources, startIdleAutoPause, runSandboxCommand } from './daytona.js';
 import { toolCatalog, secretStatus } from './tools.js';
 import { normalizeMcpServer, publicMcpServer, testMcpServer } from './mcp.js';
+import { integrationSecretStatus, saveEncryptedSecret, deleteEncryptedSecret, loadEncryptedSecrets, integrationAction } from './integrations.js';
+loadEncryptedSecrets();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -387,7 +389,11 @@ app.patch('/api/mcp-servers/:id', (req,res)=>{const row=db.prepare('SELECT * FRO
 app.delete('/api/mcp-servers/:id', (req,res)=>{const r=db.prepare('DELETE FROM mcp_servers WHERE id=?').run(req.params.id);res.status(r.changes?200:404).json(r.changes?{ok:true}:{error:'MCP server not found.'})});
 app.post('/api/mcp-servers/:id/test', async(req,res)=>{const row=db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(req.params.id);if(!row)return res.status(404).json({error:'MCP server not found.'});try{const result=await testMcpServer({url:row.url,headers:JSON.parse(row.headers_json||'{}')});db.prepare('UPDATE mcp_servers SET last_status=?,last_tools_json=?,last_tested_at=?,updated_at=? WHERE id=?').run('connected',JSON.stringify(result.tools),new Date().toISOString(),new Date().toISOString(),row.id);res.json(result)}catch(e){db.prepare('UPDATE mcp_servers SET last_status=?,last_tested_at=?,updated_at=? WHERE id=?').run('error: '+e.message.slice(0,240),new Date().toISOString(),new Date().toISOString(),row.id);res.status(502).json({error:e.message})}});
 
-app.get('/api/tools', (_req, res) => res.json({ tools: toolCatalog(), secrets: secretStatus() }));
+app.get('/api/tools', (_req, res) => res.json({ tools: toolCatalog(), secrets: integrationSecretStatus() }));
+app.get('/api/integrations', (_req,res)=>res.json({secrets:integrationSecretStatus()}));
+app.post('/api/integrations/secrets', (req,res)=>{try{res.json({secret:saveEncryptedSecret(req.body?.name,req.body?.value),secrets:integrationSecretStatus()})}catch(e){res.status(400).json({error:e.message})}});
+app.delete('/api/integrations/secrets/:name', (req,res)=>res.json({...deleteEncryptedSecret(req.params.name),secrets:integrationSecretStatus()}));
+app.post('/api/integrations/:provider/action', async(req,res)=>{try{res.json({result:await integrationAction(req.params.provider,req.body?.action,req.body?.params||{})})}catch(e){res.status(502).json({error:e.message})}});
 
 app.post('/api/workspace/terminal', async (req, res) => {
   const command = String(req.body?.command || '').trim();

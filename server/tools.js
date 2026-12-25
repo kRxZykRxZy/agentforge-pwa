@@ -9,6 +9,7 @@ import {
 } from './daytona.js';
 
 const execFileAsync = promisify(execFile);
+import { integrationAction } from './integrations.js';
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
 export const TOOL_DEFINITIONS = [
@@ -123,6 +124,11 @@ export const TOOL_DEFINITIONS = [
       }, ['task'])
     }
   }
+  ,{type:'function',function:{name:'supabase_api',description:'Supabase Management API: test/list_projects/get_project/list_functions/list_secrets/set_secret/delete_secret/logs. Params: project_ref,name,value.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
+  {type:'function',function:{name:'cloudflare_pages_api',description:'Cloudflare Pages API: test/list_accounts/list_projects/get_project/list_deployments/deploy/logs/list_env/set_env. Params: account_id,project,deployment_id,branch,name,value,environment.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
+  {type:'function',function:{name:'render_api',description:'Render API: test/list_services/get_service/list_deploys/deploy/logs/list_env/set_env/delete_env. Params: service_id,name,value.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
+  {type:'function',function:{name:'github_api',description:'GitHub API: test/list_repos/get_repo/list_prs/create_pr/list_ci/rerun_ci/logs. Params: repo owner/name,title,head,base,body,run_id.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}}
+
 ];
 
 export function toolCatalog() {
@@ -138,12 +144,12 @@ export function secretStatus(env = process.env) {
   return [
     ['FREEINFERENCE_API_KEY','FreeInference'],['DAYTONA_API_KEY','Daytona'],['APP_PASSWORD','Workspace password'],
     ['SESSION_SECRET','Session secret'],['SUPABASE_STATE_ENDPOINT','Supabase state'],['AGENTFORGE_INTERNAL_KEY','Internal key'],
-    ['GITHUB_TOKEN','GitHub token']
+    ['GITHUB_TOKEN','GitHub token'],['SUPABASE_ACCESS_TOKEN','Supabase'],['CLOUDFLARE_API_TOKEN','Cloudflare'],['CLOUDFLARE_ACCOUNT_ID','Cloudflare account'],['RENDER_API_KEY','Render']
   ].map(([name,label]) => ({ name, label, configured: Boolean(env[name]) }));
 }
 
 export async function executeTool(name, args, signal, onOutput, environment) {
-  if (!environment && name !== 'search_web') {
+  if (!environment && !['search_web','supabase_api','cloudflare_pages_api','render_api','github_api'].includes(name)) {
     throw new Error('This tool requires an active Daytona conversation workspace.');
   }
   switch (name) {
@@ -211,6 +217,10 @@ export async function executeTool(name, args, signal, onOutput, environment) {
       if (result.exit_code !== 0) throw new Error(result.stderr || 'HTTP request failed inside the Daytona sandbox.');
       return JSON.parse(result.stdout);
     }
+    case 'supabase_api': return integrationAction('supabase',args.action,args.params||{},signal);
+    case 'cloudflare_pages_api': return integrationAction('cloudflare',args.action,args.params||{},signal);
+    case 'render_api': return integrationAction('render',args.action,args.params||{},signal);
+    case 'github_api': return integrationAction('github',args.action,args.params||{},signal);
     case 'spawn_subagent':
       throw new Error('Subagents must be started by the parent agent orchestrator.');
     default:
