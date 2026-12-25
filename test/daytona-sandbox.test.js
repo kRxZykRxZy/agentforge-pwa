@@ -267,3 +267,11 @@ test('session commands are serialized FIFO on one environment', async () => {
   await Promise.all([slow, fast]);
   assert.deepEqual(order, ['slow', 'fast']);
 });
+
+test('container IP errors are detected for restart/replace recovery', async () => {
+  const { isContainerIpError } = await import('../server/daytona-sandbox.js');
+  assert.equal(isContainerIpError(new Error('failed to resolve container IP')), true);
+  assert.equal(isContainerIpError(new Error('Failed to resolve container IP for sandbox')), true);
+  assert.equal(isContainerIpError(new Error('session not found')), false);
+  assert.equal(isContainerIpError(new Error('quota exceeded')), false);
+});

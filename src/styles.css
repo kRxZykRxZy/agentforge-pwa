@@ -42,7 +42,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .nav-caption { margin: 27px 10px 9px; font: 500 9px var(--mono); color: #626b7e; letter-spacing: 1.3px; }
 .secondary-caption { margin-top: 27px; }
 .recent-caption { margin-top: 25px; }
-.recent-list { display: flex; flex-direction: column; gap: 2px; max-height: 220px; overflow: auto; scrollbar-width: thin; scrollbar-color: #31394a transparent; }
+.recent-list { display: flex; flex-direction: column; gap: 2px; max-height: 97px; overflow-y: scroll; scrollbar-width: thin; scrollbar-color: #31394a transparent; }
 .recent-item { display: flex; align-items: center; gap: 8px; min-height: 31px; width: 100%; border: 1px solid transparent; border-radius: 6px; background: transparent; padding: 4px 8px; text-align: left; color: #838da1; }
 .recent-item:hover, .recent-item.active { background: #171d29; color: #cdd3e4; border-color: #252d3e; }
 .recent-mode { width: 18px; height: 18px; display: grid; place-items: center; border-radius: 5px; color: #8f9cf0; background: rgba(143,156,240,.09); flex: 0 0 auto; }
@@ -279,3 +279,17 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .danger-button { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:30px; padding:0 10px; border:1px solid rgba(255,126,141,.28); border-radius:7px; background:rgba(255,126,141,.07); color:#f29aa4; font-size:10px; }
 .danger-button:hover:not(:disabled) { border-color:rgba(255,126,141,.55); background:rgba(255,126,141,.13); }
 @media (max-width:600px) { .environment-summary { gap:6px; } .environment-summary > div { padding:10px; } .environment-summary strong { font-size:19px; } .environment-card { padding:11px; } .environment-card-footer { align-items:flex-start; flex-direction:column; } .environment-card-footer .danger-button { width:100%; } .environment-state { font-size:9px; } }
+
+.recent-caption-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.delete-chats-button { display: inline-flex; align-items: center; gap: 4px; border: 1px solid rgba(255,126,141,.25); background: rgba(255,126,141,.07); color: #ff9aa7; border-radius: 5px; padding: 2px 6px; font-size: 9px; font-weight: 700; letter-spacing: 0; }
+.delete-chats-button:hover { background: rgba(255,126,141,.14); }
+.recent-open { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; border: 0; background: transparent; padding: 0; text-align: left; color: inherit; }
+.recent-delete { flex: 0 0 auto; display: grid; place-items: center; width: 22px; height: 22px; border: 0; border-radius: 5px; background: transparent; color: #697286; opacity: 0; }
+.recent-item:hover .recent-delete, .recent-item.active .recent-delete { opacity: 1; }
+.recent-delete:hover { color: #ff9aa7; background: rgba(255,126,141,.1); }
+.context-usage { border: 1px solid var(--border-soft); background: rgba(255,255,255,.018); border-radius: 8px; padding: 8px 9px; }
+.context-usage-row { display: flex; justify-content: space-between; align-items: baseline; font-size: 10.5px; color: #cfd3df; }
+.context-usage-row strong { font: 600 10.5px var(--mono); color: #aab6ff; }
+.context-bar { height: 5px; border-radius: 3px; background: #1b2230; margin: 6px 0 5px; overflow: hidden; }
+.context-bar i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, #7288fb, #aab6ff); transition: width .3s; }
+.context-usage small { color: #6d7589; font-size: 9.5px; }

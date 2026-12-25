@@ -3,7 +3,7 @@ import { buildWorkspaceImage, isMissingBashError, safeDaytonaDetail, WORKSPACE_S
 import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
 import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
-import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless, ensureShellSession, executeSessionCommandWithRecovery, withDeadline, enqueueSessionCommand, isCommandTimeoutError } from './daytona-sandbox.js';
+import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless, ensureShellSession, executeSessionCommandWithRecovery, withDeadline, enqueueSessionCommand, isCommandTimeoutError, isContainerIpError, recoverWedgedSession } from './daytona-sandbox.js';
 
 // Daytona v0 (daytona.io / app.daytona.io) — NOT the v2 platform at
 // daytona.com. The configured DAYTONA_API_KEY is a daytona.io organization
@@ -122,11 +122,29 @@ function safeWorkspacePath(input = '.') {
 }
 
 async function ensureSandboxReady(sandbox) {
-  if (sandbox.state === 'paused' || sandbox.state === 'stopped' || sandbox.state === 'archived') {
+  // Cached state goes stale (pause/stop/toolbox recycle between turns):
+  // refresh first, start if stopped/paused/archived, then wait until
+  // started so the toolbox has a container IP to resolve. Skipping the
+  // refresh is how shell calls died with "failed to resolve container
+  // IP" against a sandbox that was no longer actually started.
+  await withDeadline(
+    Promise.resolve().then(() => sandbox.refreshData?.()), 30000, 'Refreshing sandbox state'
+  ).catch(() => undefined);
+  if (['paused', 'stopped', 'archived'].includes(sandbox.state)) {
     await sandbox.start(300);
-  } else if (sandbox.state !== 'started') {
+  }
+  if (sandbox.state !== 'started') {
+    await sandbox.waitUntilStarted(300);
+    await withDeadline(
+      Promise.resolve().then(() => sandbox.refreshData?.()), 30000, 'Refreshing sandbox state'
+    ).catch(() => undefined);
+  }
+  if (['paused', 'stopped', 'archived'].includes(sandbox.state)) {
+    // Wait returned but it fell back to stopped: restart once.
+    await sandbox.start(300);
     await sandbox.waitUntilStarted(300);
   }
+  return sandbox.state;
 }
 
 async function ensureToolsInstalled(sandbox) {
@@ -242,27 +260,15 @@ export async function getConversationEnvironment(conversationId) {
     // conversation, and replacing only once handed back another bashless
     // sandbox and failed the retry with the same fork/exec error.
     let session = null;
-    sandbox = await prepareSandboxReplacingBashless(sandbox, {
-      maxReplacements: 2,
-      isMissingBash: (error) => Boolean(error?.missingBash) || isMissingBashError(error),
-      prepare: async (candidate) => {
+    const prepareCandidate = async (candidate) => {
         session = null;
         stage = 'start_sandbox';
         await withDeadline(ensureSandboxReady(candidate), 330000, 'Starting Daytona sandbox');
         stage = 'install_workspace_tools';
-        // Skip the setup probe for a sandbox already prepared by this
-        // process: it is an extra toolbox call that can queue behind a
-        // wedged shell and hang the whole turn before any tool runs.
         if (cached?.sandbox?.id !== candidate.id || !cached?.prepared) {
           await withDeadline(ensureToolsInstalled(candidate), 150000, 'Preparing Daytona workspace');
         }
         stage = 'connect_shell_session';
-        // v0 sessions are addressed by a caller-chosen ID and keep shell
-        // state (cwd/env) between executeSessionCommand calls. A cached
-        // or DB-stored ID can be stale (pause/restart/toolbox recycle),
-        // so always verify it and create the session before executing —
-        // never trust the cache blindly, or shell_exec dies with
-        // "session not found".
         const wantedSessionId = /^[A-Za-z0-9_-]{1,64}$/.test(
           (cached?.sandbox?.id === candidate.id ? cached.session?.id : null) || row.daytona_session_id || '')
           ? ((cached?.sandbox?.id === candidate.id ? cached.session?.id : null) || row.daytona_session_id)
@@ -275,9 +281,31 @@ export async function getConversationEnvironment(conversationId) {
             command: `cd ${WORKSPACE} && export HOME=/root`
           }, 60), 70000, 'Initialising shell session');
         }
+    };
+    sandbox = await prepareSandboxReplacingBashless(sandbox, {
+      maxReplacements: 2,
+      isMissingBash: (error) => Boolean(error?.missingBash) || isMissingBashError(error) || Boolean(error?.containerIp),
+      prepare: async (candidate) => {
+        try {
+          await prepareCandidate(candidate);
+        } catch (error) {
+          if (!isContainerIpError(error)) throw error;
+          console.warn('[Daytona] container IP unresolved; refreshing/restarting sandbox and retrying', {
+            sandboxId: candidate.id, state: candidate.state
+          });
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          await withDeadline(ensureSandboxReady(candidate), 330000, 'Restarting Daytona sandbox')
+            .catch(() => undefined);
+          try {
+            await prepareCandidate(candidate);
+          } catch (retryError) {
+            if (isContainerIpError(retryError)) retryError.containerIp = true;
+            throw retryError;
+          }
+        }
       },
       replace: async (broken, excludeIds) => {
-        console.warn('[Daytona] sandbox has no /usr/bin/bash; replacing it', { sandboxId: broken.id, excluded: excludeIds.length });
+        console.warn('[Daytona] sandbox unusable (bash/container IP); replacing it', { sandboxId: broken.id, state: broken.state, excluded: excludeIds.length });
         contexts.delete(conversationId);
         stage = 'replace_bashless_sandbox';
         const result = await getOrCreateConversationSandbox(daytona, conversationId, createParams, { excludeIds });
@@ -310,7 +338,8 @@ async function runSandboxCommandNow(environment, command, {
   cwd,
   timeoutMs = 120000,
   signal,
-  onOutput
+  onOutput,
+  _ipRetried = false
 } = {}) {
   const startedAt = Date.now();
   const workingDirectory = cwd ? safeWorkspacePath(cwd) : null;
@@ -352,6 +381,27 @@ async function runSandboxCommandNow(environment, command, {
       }
     });
   } catch (error) {
+    if (isContainerIpError(error) && !_ipRetried) {
+      // Toolbox could not resolve the container IP: sandbox likely
+      // stopped/paused/recycled since the environment was cached.
+      // Refresh, restart if needed, wait for started, fresh session,
+      // then retry the command once (it never ran).
+      console.warn('[Daytona] container IP unresolved during shell command; restarting sandbox and retrying', {
+        conversationId: environment.conversationId || null,
+        sandboxId: environment.sandbox.id, state: environment.sandbox.state
+      });
+      clearInterval(heartbeat);
+      await withDeadline(ensureSandboxReady(environment.sandbox), 330000, 'Restarting Daytona sandbox');
+      await recoverWedgedSession(environment, {
+        initCommand: `cd ${WORKSPACE} && export HOME=/root`,
+        onSessionReady: (session) => {
+          if (environment.conversationId) {
+            setConversationSandbox(environment.conversationId, environment.sandbox.id, session.id);
+          }
+        }
+      });
+      return runSandboxCommandNow(environment, command, { cwd, timeoutMs, signal, onOutput, _ipRetried: true });
+    }
     if (isCommandTimeoutError(error)) {
       return {
         exit_code: null, signal: null, stdout: '',

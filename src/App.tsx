@@ -28,6 +28,7 @@ type LiveEvent = {
 };
 type TreeEntry = { name: string; path: string; type: 'directory' | 'file'; size?: number; children?: TreeEntry[] };
 type Conversation = { id: string; mode: Mode; title: string; updated_at: string; last_message?: string | null };
+type ContextUsage = { estimatedTokens: number; thresholdTokens: number; percent: number; compacted: boolean; messages: number; lastPromptTokens?: number | null; cachedShare?: number | null };
 type Environment = { id: string; name: string; state: string; createdAt?: string | null; conversationId?: string | null; conversationTitle?: string | null; mode?: Mode | null; managed: boolean };
 type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }> };
 type StatusInfo = {
@@ -111,6 +112,8 @@ function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
+  const [deletingChat, setDeletingChat] = useState<string | null>(null);
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [environmentsLoading, setEnvironmentsLoading] = useState(false);
   const [deletingEnvironment, setDeletingEnvironment] = useState<string | null>(null);
@@ -180,6 +183,12 @@ function App() {
     setConversations(result.conversations);
   }, []);
 
+  const loadContextUsage = useCallback(async (id: string | null) => {
+    if (!id) { setContextUsage(null); return; }
+    try { setContextUsage(await jsonFetch<ContextUsage>(`/api/conversations/${id}/context`)); }
+    catch { setContextUsage(null); }
+  }, []);
+
   const loadEnvironments = useCallback(async () => {
     setEnvironmentsLoading(true);
     try { const result = await jsonFetch<{ environments: Environment[] }>('/api/environments'); setEnvironments(result.environments); }
@@ -196,6 +205,36 @@ function App() {
       if (environment.conversationId === conversationId) { setTree([]); setSelectedFile(''); setFileContent(''); setRunnerState('offline'); }
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not delete sandbox.'); }
     finally { setDeletingEnvironment(null); }
+  };
+
+  const deleteChat = async (conversation: Conversation) => {
+    if (!window.confirm('Delete chat "' + conversation.title + '" and its sandbox? This cannot be undone.')) return;
+    setDeletingChat(conversation.id);
+    try {
+      await jsonFetch('/api/conversations/' + encodeURIComponent(conversation.id), { method: 'DELETE' });
+      setConversations(old => old.filter(item => item.id !== conversation.id));
+      if (conversation.id === conversationId) {
+        setConversationId(null); setCurrentRun(null); setMessages([]); setEvents([]); resetStreaming(); setContextUsage(null);
+        localStorage.removeItem('agentforge:conversation'); localStorage.removeItem('agentforge:lastRun');
+      }
+      loadEnvironments().catch(() => undefined);
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not delete chat.'); }
+    finally { setDeletingChat(null); }
+  };
+
+  const deleteAllChats = async () => {
+    if (!conversations.length) return;
+    if (!window.confirm('Delete all ' + conversations.length + ' chats and their sandboxes? Active runs are skipped. This cannot be undone.')) return;
+    setDeletingChat('all');
+    try {
+      const result = await jsonFetch<{ deleted: number; skipped: number }>('/api/conversations', { method: 'DELETE' });
+      await loadConversations();
+      setConversationId(null); setCurrentRun(null); setMessages([]); setEvents([]); resetStreaming(); setContextUsage(null);
+      localStorage.removeItem('agentforge:conversation'); localStorage.removeItem('agentforge:lastRun');
+      loadEnvironments().catch(() => undefined);
+      if (result.skipped) setError(result.skipped + ' chat(s) skipped because a run is active. Stop them first.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not delete chats.'); }
+    finally { setDeletingChat(null); }
   };
 
   const loadTree = useCallback(async () => {
@@ -248,7 +287,10 @@ function App() {
     if (!conversationId || !authenticated) return;
     localStorage.setItem('agentforge:conversation', conversationId);
     loadMessages(conversationId).catch(() => setMessages([]));
-  }, [conversationId, authenticated, loadMessages]);
+    loadContextUsage(conversationId);
+    const timer = window.setInterval(() => loadContextUsage(conversationId), 15000);
+    return () => window.clearInterval(timer);
+  }, [conversationId, authenticated, loadMessages, loadContextUsage]);
 
   useEffect(() => {
     if (!authenticated || currentRun || !runs.length) return;
@@ -514,10 +556,15 @@ function App() {
           <button className={`nav-item ${view === 'files' ? 'active' : ''}`} onClick={() => { setView('files'); setMobileNav(false); loadTree(); }}><Folder size={17} /> Files</button>
           <button className={`nav-item ${view === 'activity' ? 'active' : ''}`} onClick={() => { setView('activity'); setMobileNav(false); }}><Activity size={17} /> Activity</button>
           <button className={`nav-item ${view === 'environments' ? 'active' : ''}`} onClick={() => { setView('environments'); setMobileNav(false); loadEnvironments(); }}><Server size={17} /> Environments <span className="nav-pill">{environments.length}</span></button>
-          <div className="nav-caption recent-caption">RECENT WORKSPACES</div>
-          <div className="recent-list">{conversations.map(conversation => <button key={conversation.id} className={`recent-item ${conversationId === conversation.id ? 'active' : ''}`} onClick={() => openConversation(conversation)}><span className={`recent-mode ${conversation.mode}`}>{conversation.mode === 'chat' ? <MessageSquare size={13} /> : conversation.mode === 'agent' ? <Bot size={13} /> : <Clock3 size={13} />}</span><span className="recent-title">{conversation.title}</span></button>)}{!conversations.length && <div className="recent-empty">Your conversations will show here.</div>}</div>
+          <div className="nav-caption recent-caption recent-caption-row"><span>RECENT WORKSPACES</span>{conversations.length > 0 && <button className="delete-chats-button" onClick={deleteAllChats} disabled={deletingChat === 'all'} title="Delete all chats"><Trash2 size={12} /> {deletingChat === 'all' ? 'Deleting…' : 'Delete chats'}</button>}</div>
+          <div className="recent-list">{conversations.map(conversation => <div key={conversation.id} className={`recent-item ${conversationId === conversation.id ? 'active' : ''}`}><button className="recent-open" onClick={() => openConversation(conversation)}><span className={`recent-mode ${conversation.mode}`}>{conversation.mode === 'chat' ? <MessageSquare size={13} /> : conversation.mode === 'agent' ? <Bot size={13} /> : <Clock3 size={13} />}</span><span className="recent-title">{conversation.title}</span></button><button className="recent-delete" onClick={() => deleteChat(conversation)} disabled={deletingChat === conversation.id} title="Delete chat" aria-label={'Delete chat ' + conversation.title}><Trash2 size={12} /></button></div>)}{!conversations.length && <div className="recent-empty">Your conversations will show here.</div>}</div>
         </div>
         <div className="sidebar-bottom">
+          {contextUsage && <div className="context-usage" title={'Estimated context tokens. Compaction runs above ' + contextUsage.thresholdTokens.toLocaleString() + ' tokens.'}>
+            <div className="context-usage-row"><span>Context</span><strong>{Math.round(contextUsage.estimatedTokens / 1000)}k / {Math.round(contextUsage.thresholdTokens / 1000)}k</strong></div>
+            <div className="context-bar"><i style={{ width: Math.max(1, Math.min(100, contextUsage.percent)) + '%' }} /></div>
+            <small>{contextUsage.percent}% of compaction limit{contextUsage.compacted ? ' · compacted' : ''}{contextUsage.cachedShare != null ? ' · ' + Math.round(contextUsage.cachedShare * 100) + '% cached' : ''}</small>
+          </div>}
           <div className="workspace-health"><span className={`health-dot ${runnerState}`} /><div><strong>Daytona {runnerState === 'checking' ? 'checking' : runnerState}</strong><small>Persistent sandbox</small></div><MoreHorizontal size={16} /></div>
           <div className="provider-mini"><span className={`health-dot ${status?.apiKeyReady ? 'online' : 'offline'}`} /><div><strong>FreeInference</strong><small>{status?.apiKeyReady ? 'API key configured' : 'API key missing'}</small></div><a href="https://doc.freeinference.org/quickstart" target="_blank" rel="noreferrer" aria-label="FreeInference quickstart"><ArrowUpRight size={15} /></a></div>
           <button className="profile-row" onClick={logout}><div className="avatar">AF</div><div><strong>Workspace admin</strong><small>Local instance</small></div><MoreHorizontal size={17} /></button>

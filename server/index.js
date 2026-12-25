@@ -14,6 +14,7 @@ import {
   getActivePersistentRuns
 } from './db.js';
 import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults, freeInferenceQueueStats } from './agent.js';
+import { compactionThresholdTokens } from './context.js';
 import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment, checkDaytonaAuth } from './daytona.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -123,6 +124,71 @@ app.get('/api/models', async (_req, res) => {
 });
 
 app.get('/api/conversations', (_req, res) => res.json({ conversations: listConversations(50) }));
+
+app.get('/api/conversations/:id/context', (req, res) => {
+  const conversation = db.prepare('SELECT id, mode FROM conversations WHERE id = ?').get(req.params.id);
+  if (!conversation) return res.status(404).json({ error: 'Conversation not found.' });
+  const compaction = db.prepare('SELECT summary, through_seq FROM context_compactions WHERE conversation_id = ?').get(req.params.id);
+  const afterSeq = compaction?.through_seq || 0;
+  const row = db.prepare(`SELECT COUNT(*) AS messages,
+      COALESCE(SUM(LENGTH(content) + COALESCE(LENGTH(metadata_json), 0)), 0) AS chars
+    FROM messages WHERE conversation_id = ? AND rowid > ?`).get(req.params.id, afterSeq);
+  const summaryTokens = compaction ? Math.ceil(compaction.summary.length / 4) : 0;
+  // ~4 chars/token, matching server/context.js estimateTokens.
+  const estimatedTokens = summaryTokens + Math.ceil((row.chars || 0) / 4) + (row.messages || 0) * 4;
+  const thresholdTokens = compactionThresholdTokens();
+  const usageRow = db.prepare(`SELECT e.data_json FROM events e
+    JOIN runs r ON r.id = e.run_id
+    WHERE r.conversation_id = ? AND e.type = 'model_usage'
+    ORDER BY e.id DESC LIMIT 1`).get(req.params.id);
+  let lastUsage = null;
+  try { lastUsage = usageRow ? JSON.parse(usageRow.data_json) : null; } catch { lastUsage = null; }
+  res.json({
+    conversationId: conversation.id,
+    estimatedTokens,
+    thresholdTokens,
+    percent: Math.min(100, Math.round((estimatedTokens / thresholdTokens) * 1000) / 10),
+    compacted: Boolean(compaction),
+    messages: row.messages || 0,
+    lastPromptTokens: lastUsage?.prompt_tokens ?? null,
+    cachedShare: lastUsage?.cached_share ?? null
+  });
+});
+
+async function deleteConversation(id) {
+  const conversation = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+  if (!conversation) return false;
+  const active = db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND status IN ('running', 'queued', 'paused') LIMIT 1").get(id);
+  if (active) throw new Error('Stop the active run before deleting this chat.');
+  if (conversation.daytona_sandbox_id) {
+    await deleteManagedEnvironment(conversation.daytona_sandbox_id).catch((error) => {
+      console.warn('Could not delete sandbox for deleted chat:', error?.message || error);
+    });
+  }
+  db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+  return true;
+}
+
+app.delete('/api/conversations/:id', async (req, res) => {
+  try {
+    if (!(await deleteConversation(String(req.params.id)))) {
+      return res.status(404).json({ error: 'Conversation not found.' });
+    }
+    res.json({ deleted: true, conversationId: String(req.params.id) });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Could not delete chat.' });
+  }
+});
+
+app.delete('/api/conversations', async (_req, res) => {
+  const rows = db.prepare('SELECT id FROM conversations').all();
+  let deleted = 0; const skipped = [];
+  for (const row of rows) {
+    try { if (await deleteConversation(row.id)) deleted += 1; }
+    catch { skipped.push(row.id); }
+  }
+  res.json({ deleted, skipped: skipped.length });
+});
 app.post('/api/conversations', (req, res) => {
   const mode = ['chat', 'agent', 'persistent'].includes(req.body?.mode) ? req.body.mode : 'agent';
   const conversation = createConversation(mode);

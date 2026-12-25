@@ -380,3 +380,14 @@ export async function recoverWedgedSession(environment, {
   onSessionReady?.(environment.session);
   return environment.session;
 }
+
+export function isContainerIpError(error) {
+  const text = [
+    error?.message, error?.result,
+    error?.artifacts?.stdout, error?.artifacts?.stderr,
+    error?.response?.data?.message, error?.response?.data?.error,
+    error?.data?.message, error?.cause?.message,
+    typeof error === 'string' ? error : ''
+  ].filter(Boolean).join(' ');
+  return /failed to resolve container ip|resolve container ip|container ip.*(not found|unavailable|failed)|no ip address.*container/i.test(text);
+}
