@@ -5,10 +5,10 @@ import {
 } from './db.js';
 import {
   canonicalMessage, canonicalMessages, canonicalTools, canonicalToolCall,
-  compactHistory, compactionThresholdTokens, estimateTokens
+  compactHistory, compactionThresholdTokens, estimateTokens, prefixDebug
 } from './context.js';
 import { TOOL_DEFINITIONS, executeTool } from './tools.js';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { getConversationEnvironment, pauseConversationSandbox, terminateConversationCommands } from './daytona.js';
 import { enqueueFreeInference, freeInferenceQueueStats } from './freeinference-queue.js';
 import { parsePlanSteps, normaliseTodos } from './features.js';
@@ -80,18 +80,21 @@ function decodeMessages(rows) {
   return rows.map((row) => {
     const message = { role: row.role, content: row.content || '' };
     if (row.metadata?.tool_calls) message.tool_calls = row.metadata.tool_calls;
+    if (row.metadata?.reasoning_content) message.reasoning_content = row.metadata.reasoning_content;
     if (row.metadata?.tool_call_id) message.tool_call_id = row.metadata.tool_call_id;
     if (row.role === 'tool' && row.metadata?.name) message.name = row.metadata.name;
     return message;
   });
 }
 
-function safeJson(value, max = 18000) {
+function safeJson(value, max = 10000) {
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
   return text.length > max ? `${text.slice(0, max)}\n...[output truncated]` : text;
 }
 
-async function streamCompletionQueued({ model, messages, tools, responseFormat, signal, onToken, reasoningLevel }) {
+const lastRequestByScope = new Map();
+
+async function streamCompletionQueued({ model, messages, tools, responseFormat, signal, onToken, reasoningLevel, cacheScope }) {
   const client = getClient();
   // Fixed parameter/key order and canonical messages/tools every request:
   // the prompt prefix (system + tools + history) must be byte-identical
@@ -107,8 +110,25 @@ async function streamCompletionQueued({ model, messages, tools, responseFormat, 
   params.max_tokens = 4096;
   params.stream = true;
   params.stream_options = { include_usage: true };
-  const stream = await client.chat.completions.create(params, { signal });
+  // Session affinity: stable per conversation+role so sequential steps
+  // route to the replica holding this prefix in its KV/radix cache.
+  // Executor, reviewer and each subagent get separate scopes so their
+  // different prefixes do not evict each other on one replica.
+  const affinity = cacheScope ? `agentforge:${cacheScope}` : null;
+  if (affinity) params.prompt_cache_key = affinity;
+  const serialized = JSON.stringify({ model, messages: params.messages, tools: params.tools || null, reasoning: params.reasoning_effort || null });
+  const prefixHash = createHash('sha256').update(serialized).digest('hex').slice(0, 16);
+  const previousSerialized = cacheScope ? lastRequestByScope.get(cacheScope) : null;
+  const debug = previousSerialized
+    ? { prefix_hash: prefixHash, cache_scope: cacheScope, ...prefixDebug(previousSerialized, serialized) }
+    : { prefix_hash: prefixHash, cache_scope: cacheScope || null, first_in_scope: true };
+  if (cacheScope) lastRequestByScope.set(cacheScope, serialized);
+  const stream = await client.chat.completions.create(params, {
+    signal,
+    ...(affinity ? { headers: { 'x-session-affinity': affinity } } : {})
+  });
   let content = '';
+  let reasoningContent = '';
   const calls = new Map();
   let finishReason = null;
   let usage = null;
@@ -118,6 +138,9 @@ async function streamCompletionQueued({ model, messages, tools, responseFormat, 
     if (!choice) continue;
     if (choice.finish_reason) finishReason = choice.finish_reason;
     const delta = choice.delta || {};
+    if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+      reasoningContent += delta.reasoning_content;
+    }
     if (typeof delta.content === 'string' && delta.content) {
       content += delta.content;
       onToken?.(delta.content);
@@ -133,6 +156,8 @@ async function streamCompletionQueued({ model, messages, tools, responseFormat, 
   const cachedTokens = usage?.prompt_tokens_details?.cached_tokens ?? usage?.cached_tokens ?? null;
   return {
     content,
+    reasoningContent,
+    cacheDebug: debug,
     toolCalls: [...calls.values()].map(canonicalToolCall),
     finishReason,
     usage: usage ? {
@@ -141,7 +166,8 @@ async function streamCompletionQueued({ model, messages, tools, responseFormat, 
       cached_tokens: cachedTokens,
       cached_share: usage.prompt_tokens && cachedTokens !== null
         ? Math.round((cachedTokens / usage.prompt_tokens) * 1000) / 10 : null,
-      cost_usd: usage.cost_usd ?? usage.cost ?? null
+      cost_usd: usage.cost_usd ?? usage.cost ?? null,
+      ...debug
     } : null
   };
 }
@@ -248,10 +274,11 @@ async function runSubagent(run, task, model, signal, environment, parentToolCall
         messages,
         reasoningLevel: run.reasoning_level,
         tools: subagentTools,
+        cacheScope: `subagent:${subagentId}`,
         signal,
         onToken: (token) => emitEvent(run.id, 'subagent_token', { subagent_id: subagentId, token, model })
       });
-      messages.push(canonicalMessage({ role: 'assistant', content: result.content || '', ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}) }));
+      messages.push(canonicalMessage({ role: 'assistant', content: result.content || '', reasoning_content: result.reasoningContent || '', ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}) }));
       if (!result.toolCalls.length) {
         const finalText = result.content || 'Subagent finished without a text response.';
         emitEvent(run.id, 'subagent_complete', { subagent_id: subagentId, parent_tool_call_id: parentToolCallId, tool_calls: toolCallCount, result: safeJson(finalText, 6000) });
@@ -314,6 +341,7 @@ async function executeAgentTurn(run, signal, cycle = 1) {
       messages,
       reasoningLevel: run.reasoning_level,
       tools: TOOL_DEFINITIONS,
+      cacheScope: `executor:${run.conversation_id}:${model}`,
       signal,
       onToken: (token) => emitEvent(run.id, 'token', { token, model, cycle, segment: `${cycle}:${step + 1}` })
     });
@@ -323,11 +351,14 @@ async function executeAgentTurn(run, signal, cycle = 1) {
       runId: run.id,
       role: 'assistant',
       content: result.content,
-      metadata: result.toolCalls.length ? { tool_calls: result.toolCalls } : null
+      metadata: (result.toolCalls.length || result.reasoningContent)
+        ? { ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}), ...(result.reasoningContent ? { reasoning_content: result.reasoningContent } : {}) }
+        : null
     });
     messages.push(canonicalMessage({
       role: 'assistant',
       content: result.content,
+      reasoning_content: result.reasoningContent || '',
       ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {})
     }));
     if (!result.toolCalls.length) {
@@ -416,6 +447,7 @@ async function runChat(run, signal) {
     model: run.executor_model,
     messages,
     reasoningLevel: run.reasoning_level,
+    cacheScope: `chat:${run.conversation_id}:${run.executor_model}`,
     signal,
     onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model, segment: 'chat' })
   });
@@ -450,11 +482,11 @@ async function reviewPersistentWork(run, signal) {
     context.lastSeq = delta[delta.length - 1].seq;
     const evidence = delta.map((item) => ({
       role: item.role,
-      content: String(item.content || '').slice(0, 4500)
+      content: String(item.content || '').slice(0, 3000)
     }));
     context.messages.push({
       role: 'user',
-      content: `New evidence since last review:\n${safeJson(evidence, 60000)}`
+      content: `New evidence since last review:\n${safeJson(evidence, 30000)}`
     });
   }
   const compacted = compactHistory(context.messages.slice(1), {
@@ -467,6 +499,7 @@ async function reviewPersistentWork(run, signal) {
   const result = await streamCompletion({
     model: run.reviewer_model,
     reasoningLevel: run.reasoning_level,
+    cacheScope: `reviewer:${run.id}:${run.reviewer_model}`,
     messages: context.messages,
     responseFormat: { type: 'json_object' },
     signal
@@ -568,7 +601,8 @@ async function generatePlan(run, signal) {
   const messages = loadConversationMessages(run.conversation_id, agentSystemPrompt, TOOL_DEFINITIONS);
   messages.push({ role: 'user', content: 'PLAN MODE: Do not use any tools yet. Reply with a short numbered plan (5-12 steps) for completing the task above, including verification steps. Numbered list only.' });
   const result = await streamCompletion({
-    model: run.executor_model, messages, reasoningLevel: run.reasoning_level, signal,
+    model: run.executor_model, messages, reasoningLevel: run.reasoning_level,
+    cacheScope: `plan:${run.conversation_id}:${run.executor_model}`, signal,
     onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model, segment: 'plan' })
   });
   if (result.usage) emitEvent(run.id, 'model_usage', { model: run.executor_model, plan: true, ...result.usage });
