@@ -185,13 +185,13 @@ function App() {
   }, []);
 
   const deleteEnvironment = async (environment: Environment) => {
-    if (!window.confirm('Permanently delete ' + environment.name + ' and its entire filesystem? This cannot be undone.')) return;
+    if (!window.confirm('Permanently delete sandbox ' + environment.name + ' and everything in it? This cannot be undone.')) return;
     setDeletingEnvironment(environment.id);
     try {
       await jsonFetch('/api/environments/' + encodeURIComponent(environment.id), { method: 'DELETE' });
       await loadEnvironments();
       if (environment.conversationId === conversationId) { setTree([]); setSelectedFile(''); setFileContent(''); setRunnerState('offline'); }
-    } catch (err) { setError(err instanceof Error ? err.message : 'Could not delete environment.'); }
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not delete sandbox.'); }
     finally { setDeletingEnvironment(null); }
   };
 
@@ -542,12 +542,12 @@ function App() {
           </section>
         ) : view === 'environments' ? (
           <section className="activity-page environments-page">
-            <div className="page-title-row"><div><div className="eyebrow">DAYTONA MANAGEMENT</div><h1>Environments</h1><p>Inspect AgentForge sandboxes and permanently remove their filesystems.</p></div><button className="secondary-button" onClick={loadEnvironments} disabled={environmentsLoading}><RefreshCw size={15} /> {environmentsLoading ? 'Refreshing…' : 'Refresh'}</button></div>
+            <div className="page-title-row"><div><div className="eyebrow">DAYTONA MANAGEMENT</div><h1>Environments</h1><p>Inspect AgentForge sandboxes and permanently delete sandboxes you no longer need.</p></div><button className="secondary-button" onClick={loadEnvironments} disabled={environmentsLoading}><RefreshCw size={15} /> {environmentsLoading ? 'Refreshing…' : 'Refresh'}</button></div>
             <div className="environment-summary"><div><span>Total environments</span><strong>{environments.length}</strong></div><div><span>Running</span><strong>{environments.filter(item => item.state === 'started' || item.state === 'running').length}</strong></div><div><span>Stopped / paused</span><strong>{environments.filter(item => item.state === 'stopped' || item.state === 'paused').length}</strong></div></div>
             <div className="environment-list">
               {environments.map(environment => <article className="environment-card" key={environment.id}>
                 <div className="environment-card-main"><div className="environment-icon"><Server size={18} /></div><div className="environment-info"><strong>{environment.conversationTitle || environment.name}</strong><small>{environment.name} · {environment.mode || 'unlinked'}</small><code>{environment.id}</code></div><span className={'environment-state ' + environment.state}><i />{environment.state}</span></div>
-                <div className="environment-card-footer"><span>{environment.createdAt ? 'Created ' + new Date(environment.createdAt).toLocaleString() : 'Creation time unavailable'}</span><button className="danger-button" onClick={() => deleteEnvironment(environment)} disabled={deletingEnvironment === environment.id}><Trash2 size={14} />{deletingEnvironment === environment.id ? 'Deleting…' : 'Delete filesystem'}</button></div>
+                <div className="environment-card-footer"><span>{environment.createdAt ? 'Created ' + new Date(environment.createdAt).toLocaleString() : 'Creation time unavailable'}</span><button className="danger-button" onClick={() => deleteEnvironment(environment)} disabled={deletingEnvironment === environment.id}><Trash2 size={14} />{deletingEnvironment === environment.id ? 'Deleting…' : 'Delete sandbox'}</button></div>
               </article>)}
               {!environments.length && <div className="empty-state"><Server size={25} /><h3>No environments found</h3><p>Agent and Persistent conversations create Daytona environments when first used.</p></div>}
             </div>

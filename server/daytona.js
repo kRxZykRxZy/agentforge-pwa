@@ -1,9 +1,9 @@
 import { Daytona } from '@daytona/sdk';
-import { buildWorkspaceImage, isMissingBashError, WORKSPACE_SETUP_COMMAND } from './daytona-image.js';
+import { buildWorkspaceImage, isMissingBashError, safeDaytonaDetail, WORKSPACE_SETUP_COMMAND } from './daytona-image.js';
 import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
 import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
-import { getOrCreateConversationSandbox, isUsableSandboxState } from './daytona-sandbox.js';
+import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless } from './daytona-sandbox.js';
 
 // Daytona v0 (daytona.io / app.daytona.io) — NOT the v2 platform at
 // daytona.com. The configured DAYTONA_API_KEY is a daytona.io organization
@@ -82,7 +82,8 @@ function friendlyDaytonaError(error, stage) {
     name: typeof error?.name === 'string' ? error.name : 'Error',
     status,
     code: typeof error?.code === 'string' ? error.code.slice(0, 80) : undefined,
-    requestId: typeof error?.requestId === 'string' ? error.requestId.slice(0, 120) : undefined
+    requestId: typeof error?.requestId === 'string' ? error.requestId.slice(0, 120) : undefined,
+    message: safeDaytonaDetail(error?.message || error, 300)
   });
   if (isDaytonaAuthError(error)) {
     return new Error('Daytona authentication failed (HTTP 401). The DAYTONA_API_KEY configured on Render was rejected. Replace it with a current organization API key from app.daytona.io/dashboard/keys (write:sandboxes permission), with no quotes or Bearer prefix, then redeploy.');
@@ -131,16 +132,28 @@ async function ensureSandboxReady(sandbox) {
 async function ensureToolsInstalled(sandbox) {
   let setup;
   try {
-    setup = await sandbox.process.executeCommand(WORKSPACE_SETUP_COMMAND, WORKSPACE, undefined, 600);
+    // Run from '/' and let the command create /workspace: a fresh
+    // custom-image sandbox has no /workspace, and exec with a missing
+    // cwd fails as "fork/exec /usr/bin/bash: no such file or directory".
+    setup = await sandbox.process.executeCommand(WORKSPACE_SETUP_COMMAND, '/', undefined, 600);
   } catch (error) {
     // Sandboxes created from the old slim image have no /usr/bin/bash and
     // cannot be repaired in place (the toolbox needs bash to run anything,
     // including an installer). Tag it so the caller replaces the sandbox.
+    console.error('[Daytona] workspace setup command failed', {
+      sandboxId: sandbox.id,
+      message: safeDaytonaDetail(error?.message || error)
+    });
     if (isMissingBashError(error)) error.missingBash = true;
     throw error;
   }
   if (setup.exitCode !== undefined && setup.exitCode !== 0) {
-    const detail = setup.result || setup.artifacts?.stdout || 'sandbox setup failed';
+    const detail = setup.result || setup.artifacts?.stdout || setup.artifacts?.stderr || 'sandbox setup failed';
+    console.error('[Daytona] workspace setup exited non-zero', {
+      sandboxId: sandbox.id,
+      exitCode: setup.exitCode,
+      detail: safeDaytonaDetail(detail)
+    });
     const error = new Error(`Could not prepare the Daytona workspace: ${detail}`);
     if (isMissingBashError(detail)) error.missingBash = true;
     throw error;
@@ -222,58 +235,59 @@ export async function getConversationEnvironment(conversationId) {
       row.daytona_sandbox_id = sandbox.id;
     }
 
-    stage = 'start_sandbox';
-    await ensureSandboxReady(sandbox);
-    stage = 'install_workspace_tools';
-    try {
-      await ensureToolsInstalled(sandbox);
-    } catch (error) {
-      if (!error?.missingBash) throw error;
-      // Existing sandbox from the old slim image: no /usr/bin/bash, and
-      // the toolbox cannot run anything to fix it. Replace it with a
-      // fresh sandbox from the full Node image (unique suffixed name,
-      // broken one excluded from reuse), then prepare that instead.
-      console.warn('[Daytona] sandbox has no /usr/bin/bash; replacing it', { sandboxId: sandbox.id });
-      const broken = sandbox;
-      contexts.delete(conversationId);
-      stage = 'replace_bashless_sandbox';
-      const result = await getOrCreateConversationSandbox(daytona, conversationId, createParams, {
-        excludeIds: [broken.id]
-      });
-      sandbox = result.sandbox;
-      setConversationSandbox(conversationId, sandbox.id, null);
-      row.daytona_sandbox_id = sandbox.id;
-      row.daytona_session_id = null;
-      stage = 'start_sandbox';
-      await ensureSandboxReady(sandbox);
-      stage = 'install_workspace_tools';
-      await ensureToolsInstalled(sandbox);
-      // Best effort: don't leave the unusable sandbox eating quota.
-      broken.delete?.(120, true).catch(() => undefined);
-    }
-
-    stage = 'connect_shell_session';
-    // v0 sessions are addressed by a caller-chosen ID and keep shell state
-    // (cwd/env) between executeSessionCommand calls.
-    let session = cached?.sandbox?.id === sandbox.id ? cached.session : null;
-    const wantedSessionId = /^[A-Za-z0-9_-]{1,64}$/.test(row.daytona_session_id || '')
-      ? row.daytona_session_id : SESSION_ID;
-    if (!session) {
-      try {
-        await sandbox.process.getSession(wantedSessionId);
-        session = { id: wantedSessionId };
-      } catch {
+    // Start + tool setup + shell session, replacing the sandbox whenever
+    // it turns out to have no /usr/bin/bash (old slim image; the toolbox
+    // cannot run anything to repair it). This loops with every broken
+    // sandbox excluded: several bashless sandboxes can exist for one
+    // conversation, and replacing only once handed back another bashless
+    // sandbox and failed the retry with the same fork/exec error.
+    let session = null;
+    sandbox = await prepareSandboxReplacingBashless(sandbox, {
+      maxReplacements: 2,
+      isMissingBash: (error) => Boolean(error?.missingBash) || isMissingBashError(error),
+      prepare: async (candidate) => {
         session = null;
+        stage = 'start_sandbox';
+        await ensureSandboxReady(candidate);
+        stage = 'install_workspace_tools';
+        await ensureToolsInstalled(candidate);
+        stage = 'connect_shell_session';
+        // v0 sessions are addressed by a caller-chosen ID and keep shell
+        // state (cwd/env) between executeSessionCommand calls.
+        session = cached?.sandbox?.id === candidate.id ? cached.session : null;
+        const wantedSessionId = /^[A-Za-z0-9_-]{1,64}$/.test(row.daytona_session_id || '')
+          ? row.daytona_session_id : SESSION_ID;
+        if (!session) {
+          try {
+            await candidate.process.getSession(wantedSessionId);
+            session = { id: wantedSessionId };
+          } catch {
+            session = null;
+          }
+        }
+        if (!session) {
+          stage = 'create_shell_session';
+          await candidate.process.createSession(wantedSessionId);
+          session = { id: wantedSessionId };
+          await candidate.process.executeSessionCommand(session.id, {
+            command: `cd ${WORKSPACE} && export HOME=/root`
+          }, 60);
+        }
+      },
+      replace: async (broken, excludeIds) => {
+        console.warn('[Daytona] sandbox has no /usr/bin/bash; replacing it', { sandboxId: broken.id, excluded: excludeIds.length });
+        contexts.delete(conversationId);
+        stage = 'replace_bashless_sandbox';
+        const result = await getOrCreateConversationSandbox(daytona, conversationId, createParams, { excludeIds });
+        setConversationSandbox(conversationId, result.sandbox.id, null);
+        row.daytona_sandbox_id = result.sandbox.id;
+        row.daytona_session_id = null;
+        // Best effort: don't leave the unusable sandbox eating quota or
+        // being handed back by a later reuse lookup.
+        broken.delete?.(120, true).catch(() => undefined);
+        return result.sandbox;
       }
-    }
-    if (!session) {
-      stage = 'create_shell_session';
-      await sandbox.process.createSession(wantedSessionId);
-      session = { id: wantedSessionId };
-      await sandbox.process.executeSessionCommand(session.id, {
-        command: `cd ${WORKSPACE} && export HOME=/root`
-      }, 60);
-    }
+    });
 
     stage = 'save_sandbox_reference';
     setConversationSandbox(conversationId, sandbox.id, session.id);

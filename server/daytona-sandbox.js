@@ -88,6 +88,47 @@ async function listConversationSandboxes(daytona, conversationId) {
   return [...found.values()];
 }
 
+/**
+ * Prepare a sandbox, replacing it whenever preparation fails because the
+ * sandbox image has no /usr/bin/bash. Replacement must LOOP: several
+ * bashless sandboxes from the old slim image can exist for one
+ * conversation (base name + suffixed replacements), and the reuse lookup
+ * may hand back another bashless one. Replacing only once therefore
+ * failed again on the second bashless sandbox, burning one per retry.
+ * Every broken sandbox ID is accumulated in `excludedIds` so it can
+ * never be picked again within this call.
+ *
+ * `prepare(sandbox)` starts/prepares the sandbox (throws on failure).
+ * `replace(broken, excludedIds)` returns the next sandbox to try.
+ * Resolves to the sandbox that prepared successfully.
+ */
+export async function prepareSandboxReplacingBashless(sandbox, {
+  prepare,
+  replace,
+  isMissingBash,
+  maxReplacements = 6
+} = {}) {
+  const excludedIds = [];
+  let current = sandbox;
+  for (let replacements = 0; ; replacements += 1) {
+    try {
+      await prepare(current);
+      return current;
+    } catch (error) {
+      if (!isMissingBash(error)) throw error;
+      if (replacements >= maxReplacements) {
+        throw new Error(
+          `Could not prepare the Daytona workspace: /usr/bin/bash is still missing after replacing the sandbox ${replacements} time(s). ` +
+          'The workspace image may not provide bash; check the Daytona sandbox image configuration. ' +
+          `Original error: ${error?.message || error}`
+        );
+      }
+      excludedIds.push(current.id);
+      current = await replace(current, [...excludedIds]);
+    }
+  }
+}
+
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const defaultSuffix = () => randomBytes(3).toString('hex');
 

@@ -57,3 +57,53 @@ test('bashless sandbox is excluded and replaced with a suffixed sandbox', async 
   assert.equal(result.name, `${base}-beef01`);
   assert.equal(created.length, 1);
 });
+
+test('replacement loops past several bashless sandboxes, excluding each', async () => {
+  const { prepareSandboxReplacingBashless } = await import('../server/daytona-sandbox.js');
+  const bashless = new Set(['sb-1', 'sb-2', 'sb-3']);
+  const excludedSeen = [];
+  const result = await prepareSandboxReplacingBashless({ id: 'sb-1' }, {
+    isMissingBash: (e) => isMissingBashError(e),
+    prepare: async (sb) => {
+      if (bashless.has(sb.id)) throw new Error('fork/exec /usr/bin/bash: no such file or directory');
+    },
+    replace: async (broken, excludeIds) => {
+      excludedSeen.push([...excludeIds]);
+      const next = ['sb-2', 'sb-3', 'sb-good'].find((id) => !excludeIds.includes(id));
+      return { id: next };
+    }
+  });
+  assert.equal(result.id, 'sb-good');
+  assert.deepEqual(excludedSeen, [['sb-1'], ['sb-1', 'sb-2'], ['sb-1', 'sb-2', 'sb-3']]);
+});
+
+test('replacement gives up after the cap and propagates non-bash errors', async () => {
+  const { prepareSandboxReplacingBashless } = await import('../server/daytona-sandbox.js');
+  let n = 0;
+  await assert.rejects(
+    prepareSandboxReplacingBashless({ id: 'sb-0' }, {
+      isMissingBash: (e) => isMissingBashError(e),
+      maxReplacements: 2,
+      prepare: async () => { throw new Error('fork/exec /usr/bin/bash: no such file or directory'); },
+      replace: async () => ({ id: `sb-${++n}` })
+    }),
+    /still missing after replacing the sandbox 2 time/
+  );
+  await assert.rejects(
+    prepareSandboxReplacingBashless({ id: 'sb-0' }, {
+      isMissingBash: (e) => isMissingBashError(e),
+      prepare: async () => { throw new Error('quota exceeded'); },
+      replace: async () => { throw new Error('must not replace'); }
+    }),
+    /quota exceeded/
+  );
+});
+
+test('setup creates /workspace and log detail is redacted', async () => {
+  const { safeDaytonaDetail } = await import('../server/daytona-image.js');
+  assert.ok(WORKSPACE_SETUP_COMMAND.startsWith('mkdir -p /workspace'));
+  const detail = safeDaytonaDetail('Bearer secrettoken123 https://x.test/?token=abc123 sk-1234567890abcdef');
+  assert.ok(!detail.includes('secrettoken123'));
+  assert.ok(!detail.includes('abc123'));
+  assert.ok(!detail.includes('sk-1234567890abcdef'));
+});

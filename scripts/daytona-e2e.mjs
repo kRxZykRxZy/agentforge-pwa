@@ -32,8 +32,8 @@ try {
   if (sandbox.state !== 'started') await sandbox.waitUntilStarted(300);
 
   const bash = await sandbox.process.executeCommand(
-    'ls -l /usr/bin/bash && /usr/bin/bash --version | head -1 && node --version && python3 --version && git --version',
-    '/workspace', undefined, 120
+    'mkdir -p /workspace && ls -l /usr/bin/bash && /usr/bin/bash --version | head -1 && node --version && python3 --version && git --version',
+    '/', undefined, 120
   );
   console.log('executeCommand exit:', bash.exitCode);
   console.log(bash.result || bash.artifacts?.stdout || '');
