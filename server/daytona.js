@@ -1,4 +1,6 @@
 import { Daytona } from '@daytona/sdk';
+import { Image } from '@daytona/sdk/v0';
+import { buildWorkspaceImage, isMissingBashError, WORKSPACE_SETUP_COMMAND } from './daytona-image.js';
 import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
 import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
@@ -9,7 +11,6 @@ import { getOrCreateConversationSandbox, isUsableSandboxState } from './daytona-
 // key, so every call goes through the SDK's `v0` namespace with the v0 API
 // URL. The v2 namespace (api.daytona.com) rejects this key with HTTP 401.
 const DAYTONA_API_URL = process.env.DAYTONA_V0_API_URL || 'https://app.daytona.io/api';
-const IMAGE_REF = 'node:22-bookworm-slim';
 const WORKSPACE = '/workspace';
 const SESSION_ID = 'agentforge-shell';
 // v0 resources are plain cpu cores / GiB.
@@ -129,12 +130,21 @@ async function ensureSandboxReady(sandbox) {
 }
 
 async function ensureToolsInstalled(sandbox) {
-  const setup = await sandbox.process.executeCommand(
-    "mkdir -p /workspace && if ! command -v bash >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bash git python3 python3-pip python3-venv curl jq procps unzip zip build-essential; fi && git config --global user.name 'AgentForge' && git config --global user.email 'agentforge@users.noreply.github.com'",
-    WORKSPACE, undefined, 600
-  );
+  let setup;
+  try {
+    setup = await sandbox.process.executeCommand(WORKSPACE_SETUP_COMMAND, WORKSPACE, undefined, 600);
+  } catch (error) {
+    // Sandboxes created from the old slim image have no /usr/bin/bash and
+    // cannot be repaired in place (the toolbox needs bash to run anything,
+    // including an installer). Tag it so the caller replaces the sandbox.
+    if (isMissingBashError(error)) error.missingBash = true;
+    throw error;
+  }
   if (setup.exitCode !== undefined && setup.exitCode !== 0) {
-    throw new Error(`Could not prepare the Daytona workspace: ${setup.result || setup.artifacts?.stdout || 'sandbox setup failed'}`);
+    const detail = setup.result || setup.artifacts?.stdout || 'sandbox setup failed';
+    const error = new Error(`Could not prepare the Daytona workspace: ${detail}`);
+    if (isMissingBashError(detail)) error.missingBash = true;
+    throw error;
   }
 }
 
@@ -181,25 +191,27 @@ export async function getConversationEnvironment(conversationId) {
       sandbox = null;
     }
 
+    // Declarative image with bash/tools baked in (see daytona-image.js);
+    // autoStop/autoArchive/autoDelete disabled so the workspace persists
+    // across turns until explicitly deleted.
+    const createParams = (name) => ({
+      name,
+      image: buildWorkspaceImage(Image),
+      language: 'typescript',
+      resources: SANDBOX_RESOURCES,
+      labels: { app: 'agentforge', conversation: String(conversationId) },
+      autoStopInterval: 0,
+      autoArchiveInterval: 0,
+      autoDeleteInterval: -1
+    });
+
     if (!sandbox) {
       stage = 'create_sandbox';
       // Reuse an existing agentforge-<conversationId> sandbox when the DB
       // link was lost (failed setup, snapshot restore, concurrent create)
       // instead of failing with "Sandbox with name ... already exists".
       // This path is shared by Agent and Persistent modes.
-      // v0 create from a public image; Daytona builds a snapshot from it.
-      // autoStop/autoArchive/autoDelete disabled so the workspace persists
-      // across turns until explicitly deleted.
-      const result = await getOrCreateConversationSandbox(daytona, conversationId, (name) => ({
-        name,
-        image: IMAGE_REF,
-        language: 'typescript',
-        resources: SANDBOX_RESOURCES,
-        labels: { app: 'agentforge', conversation: String(conversationId) },
-        autoStopInterval: 0,
-        autoArchiveInterval: 0,
-        autoDeleteInterval: -1
-      }));
+      const result = await getOrCreateConversationSandbox(daytona, conversationId, createParams);
       sandbox = result.sandbox;
       if (result.reused) {
         console.warn('[Daytona] reusing existing sandbox for conversation', { name: result.name, mode: row.mode });
@@ -214,7 +226,32 @@ export async function getConversationEnvironment(conversationId) {
     stage = 'start_sandbox';
     await ensureSandboxReady(sandbox);
     stage = 'install_workspace_tools';
-    await ensureToolsInstalled(sandbox);
+    try {
+      await ensureToolsInstalled(sandbox);
+    } catch (error) {
+      if (!error?.missingBash) throw error;
+      // Existing sandbox from the old slim image: no /usr/bin/bash, and
+      // the toolbox cannot run anything to fix it. Replace it with a
+      // fresh sandbox from the bash-baked image (unique suffixed name,
+      // broken one excluded from reuse), then prepare that instead.
+      console.warn('[Daytona] sandbox has no /usr/bin/bash; replacing it', { sandboxId: sandbox.id });
+      const broken = sandbox;
+      contexts.delete(conversationId);
+      stage = 'replace_bashless_sandbox';
+      const result = await getOrCreateConversationSandbox(daytona, conversationId, createParams, {
+        excludeIds: [broken.id]
+      });
+      sandbox = result.sandbox;
+      setConversationSandbox(conversationId, sandbox.id, null);
+      row.daytona_sandbox_id = sandbox.id;
+      row.daytona_session_id = null;
+      stage = 'start_sandbox';
+      await ensureSandboxReady(sandbox);
+      stage = 'install_workspace_tools';
+      await ensureToolsInstalled(sandbox);
+      // Best effort: don't leave the unusable sandbox eating quota.
+      broken.delete?.(120, true).catch(() => undefined);
+    }
 
     stage = 'connect_shell_session';
     // v0 sessions are addressed by a caller-chosen ID and keep shell state

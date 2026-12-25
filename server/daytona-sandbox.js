@@ -53,9 +53,11 @@ function sandboxRank(sandbox) {
   return [started, created];
 }
 
-export function pickReusableSandbox(sandboxes, conversationId) {
+export function pickReusableSandbox(sandboxes, conversationId, excludeIds = []) {
+  const excluded = new Set(excludeIds.filter(Boolean));
   const usable = (sandboxes || []).filter((sandbox) =>
-    sandboxBelongsToConversation(sandbox, conversationId) && isUsableSandboxState(sandbox.state));
+    !excluded.has(sandbox.id)
+    && sandboxBelongsToConversation(sandbox, conversationId) && isUsableSandboxState(sandbox.state));
   usable.sort((a, b) => {
     const [aStarted, aCreated] = sandboxRank(a);
     const [bStarted, bCreated] = sandboxRank(b);
@@ -98,12 +100,13 @@ export async function getOrCreateConversationSandbox(daytona, conversationId, cr
   sleep = defaultSleep,
   suffix = defaultSuffix,
   lookupAttempts = 3,
-  maxCreateAttempts = 4
+  maxCreateAttempts = 4,
+  excludeIds = []
 } = {}) {
   const base = sandboxBaseName(conversationId);
 
   const existing = await listConversationSandboxes(daytona, conversationId);
-  const reusable = pickReusableSandbox(existing, conversationId);
+  const reusable = pickReusableSandbox(existing, conversationId, excludeIds);
   if (reusable) return { sandbox: reusable, reused: true, name: reusable.name || base };
 
   // Names already taken by unusable sandboxes cannot be created again.
@@ -129,7 +132,7 @@ export async function getOrCreateConversationSandbox(daytona, conversationId, cr
       // so retry the lookup a few times before using a suffixed name.
       for (let lookup = 0; lookup < lookupAttempts; lookup += 1) {
         const found = pickReusableSandbox(
-          await listConversationSandboxes(daytona, conversationId), conversationId);
+          await listConversationSandboxes(daytona, conversationId), conversationId, excludeIds);
         if (found) return { sandbox: found, reused: true, name: found.name || name };
         if (lookup < lookupAttempts - 1) await sleep(1000 * (lookup + 1));
       }
