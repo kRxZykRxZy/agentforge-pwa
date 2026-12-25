@@ -83,6 +83,12 @@ CREATE TABLE IF NOT EXISTS events (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
+CREATE TABLE IF NOT EXISTS context_compactions (
+  conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+  summary TEXT NOT NULL,
+  through_seq INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
 `);
 
 const conversationColumns = new Set(db.prepare('PRAGMA table_info(conversations)').all().map((column) => column.name));
@@ -115,13 +121,39 @@ export function appendMessage({ conversationId, runId = null, role, content = ''
   return saved;
 }
 
+const decodeRow = (row) => ({ ...row, metadata: row.metadata_json ? JSON.parse(row.metadata_json) : null });
+
 export function getMessages(conversationId, limit = 80) {
+  // Order by rowid (insertion order), never created_at/id: same-millisecond
+  // timestamps with UUID tie-breaks re-ordered history between steps and
+  // destroyed the provider prompt-cache prefix.
   return db.prepare(`SELECT * FROM (
-    SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, id DESC LIMIT ?
-  ) ORDER BY created_at ASC, id ASC`).all(conversationId, limit).map((row) => ({
-    ...row,
-    metadata: row.metadata_json ? JSON.parse(row.metadata_json) : null
-  }));
+    SELECT rowid AS seq, * FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT ?
+  ) ORDER BY seq ASC`).all(conversationId, limit).map(decodeRow);
+}
+
+// Full append-only history for model context (no sliding window: dropping
+// old messages shifts the prompt prefix and kills cached input).
+export function getAllMessages(conversationId) {
+  return db.prepare('SELECT rowid AS seq, * FROM messages WHERE conversation_id = ? ORDER BY rowid ASC')
+    .all(conversationId).map(decodeRow);
+}
+
+export function getMessagesAfter(conversationId, afterSeq = 0) {
+  return db.prepare('SELECT rowid AS seq, * FROM messages WHERE conversation_id = ? AND rowid > ? ORDER BY rowid ASC')
+    .all(conversationId, afterSeq).map(decodeRow);
+}
+
+export function getContextCompaction(conversationId) {
+  return db.prepare('SELECT * FROM context_compactions WHERE conversation_id = ?').get(conversationId) || null;
+}
+
+export function setContextCompaction(conversationId, summary, throughSeq) {
+  db.prepare(`INSERT INTO context_compactions (conversation_id, summary, through_seq, created_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(conversation_id) DO UPDATE SET summary = excluded.summary,
+      through_seq = excluded.through_seq, created_at = excluded.created_at`)
+    .run(conversationId, summary, throughSeq, now());
 }
 
 export function createRun({ conversationId, mode, prompt, executorModel, reviewerModel = null, durationHours = null }) {

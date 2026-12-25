@@ -1,7 +1,12 @@
 import OpenAI from 'openai';
 import {
-  db, appendMessage, getMessages, getRun, updateRun, emitEvent
+  db, appendMessage, getMessages, getAllMessages, getMessagesAfter,
+  getContextCompaction, setContextCompaction, getRun, updateRun, emitEvent
 } from './db.js';
+import {
+  canonicalMessage, canonicalMessages, canonicalTools, canonicalToolCall,
+  compactHistory, compactionThresholdTokens, estimateTokens
+} from './context.js';
 import { TOOL_DEFINITIONS, executeTool } from './tools.js';
 import { randomUUID } from 'node:crypto';
 import { getConversationEnvironment, pauseConversationSandbox, terminateConversationCommands } from './daytona.js';
@@ -86,19 +91,26 @@ function safeJson(value, max = 18000) {
 
 async function streamCompletionQueued({ model, messages, tools, responseFormat, signal, onToken }) {
   const client = getClient();
-  const params = { model, messages, stream: true, max_tokens: 4096 };
+  // Fixed parameter/key order and canonical messages/tools every request:
+  // the prompt prefix (system + tools + history) must be byte-identical
+  // to the previous step for FreeInference cached input to hit.
+  const params = { model, messages: canonicalMessages(messages) };
   if (tools?.length) {
-    params.tools = tools;
+    params.tools = canonicalTools(tools);
     params.tool_choice = 'auto';
-    params.parallel_tool_calls = true;
     params.parallel_tool_calls = true;
   }
   if (responseFormat) params.response_format = responseFormat;
+  params.max_tokens = 4096;
+  params.stream = true;
+  params.stream_options = { include_usage: true };
   const stream = await client.chat.completions.create(params, { signal });
   let content = '';
   const calls = new Map();
   let finishReason = null;
+  let usage = null;
   for await (const part of stream) {
+    if (part.usage) usage = part.usage;
     const choice = part.choices?.[0];
     if (!choice) continue;
     if (choice.finish_reason) finishReason = choice.finish_reason;
@@ -115,7 +127,19 @@ async function streamCompletionQueued({ model, messages, tools, responseFormat, 
       calls.set(item.index, current);
     }
   }
-  return { content, toolCalls: [...calls.values()], finishReason };
+  const cachedTokens = usage?.prompt_tokens_details?.cached_tokens ?? usage?.cached_tokens ?? null;
+  return {
+    content,
+    toolCalls: [...calls.values()].map(canonicalToolCall),
+    finishReason,
+    usage: usage ? {
+      prompt_tokens: usage.prompt_tokens ?? null,
+      completion_tokens: usage.completion_tokens ?? null,
+      cached_tokens: cachedTokens,
+      cached_share: usage.prompt_tokens && cachedTokens !== null
+        ? Math.round((cachedTokens / usage.prompt_tokens) * 1000) / 10 : null
+    } : null
+  };
 }
 
 // The whole streamed request (not just its start) holds the single queue
@@ -127,9 +151,33 @@ async function streamCompletion(options) {
   );
 }
 
-function loadConversationMessages(conversationId, systemPrompt, limit = 80) {
-  const rows = getMessages(conversationId, limit);
-  return [{ role: 'system', content: systemPrompt }, ...decodeMessages(rows)];
+function loadConversationMessages(conversationId, systemPrompt, tools = null) {
+  // Append-only history: never a sliding window (dropping old messages
+  // shifts the prefix and cached input collapses). Above the compaction
+  // threshold (default 350k tokens) the older prefix is folded into a
+  // deterministic summary once and checkpointed in the DB, so every later
+  // load reproduces the exact same compacted prefix bytes.
+  const checkpoint = getContextCompaction(conversationId);
+  const rows = checkpoint
+    ? getMessagesAfter(conversationId, checkpoint.through_seq)
+    : getAllMessages(conversationId);
+  const history = [
+    ...(checkpoint ? [{ role: 'user', content: checkpoint.summary }] : []),
+    ...decodeMessages(rows)
+  ];
+  const overheadTokens = estimateTokens(systemPrompt) + (tools ? estimateTokens(canonicalTools(tools)) : 0);
+  const result = compactHistory(history, {
+    overheadTokens,
+    thresholdTokens: compactionThresholdTokens()
+  });
+  if (result.compacted) {
+    // result.cut counts history entries; the checkpoint summary itself is
+    // entry 0 when present, so map back to the last compacted DB row.
+    const rowCut = result.cut - (checkpoint ? 1 : 0);
+    const throughSeq = rowCut > 0 ? rows[rowCut - 1].seq : checkpoint.through_seq;
+    setContextCompaction(conversationId, result.summary, throughSeq);
+  }
+  return [{ role: 'system', content: systemPrompt }, ...result.messages];
 }
 
 function setStatus(runId, status, extra = {}) {
@@ -198,7 +246,7 @@ async function runSubagent(run, task, model, signal, environment, parentToolCall
         signal,
         onToken: (token) => emitEvent(run.id, 'subagent_token', { subagent_id: subagentId, token, model })
       });
-      messages.push({ role: 'assistant', content: result.content || '', ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}) });
+      messages.push(canonicalMessage({ role: 'assistant', content: result.content || '', ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}) }));
       if (!result.toolCalls.length) {
         const finalText = result.content || 'Subagent finished without a text response.';
         emitEvent(run.id, 'subagent_complete', { subagent_id: subagentId, parent_tool_call_id: parentToolCallId, tool_calls: toolCallCount, result: safeJson(finalText, 6000) });
@@ -227,7 +275,7 @@ async function runSubagent(run, task, model, signal, environment, parentToolCall
           output = { error: error instanceof Error ? error.message : 'Subagent tool execution failed.' };
         }
         const outputText = safeJson(output);
-        messages.push({ role: 'tool', tool_call_id: call.id, name: toolName, content: outputText });
+        messages.push(canonicalMessage({ role: 'tool', tool_call_id: call.id, name: toolName, content: outputText }));
         emitEvent(run.id, 'tool_end', {
           id: eventId, name: toolName, duration_ms: Date.now() - started,
           output: outputText, success: !output?.error, subagent_id: subagentId
@@ -251,10 +299,14 @@ async function executeAgentTurn(run, signal, cycle = 1) {
   const environment = await getConversationEnvironment(run.conversation_id);
   let toolCallCount = 0;
   let subagentCount = subagentCounts.get(run.id) || 0;
+  // Load context once per turn, then append assistant/tool messages in
+  // memory exactly as sent. Reloading from the DB each step (with a
+  // sliding window) re-ordered/truncated history and broke the cached
+  // prefix; append-only keeps the previous prompt a strict prefix.
+  const messages = loadConversationMessages(run.conversation_id, agentSystemPrompt, TOOL_DEFINITIONS);
   for (let step = 0; step < maxToolCalls; step += 1) {
     if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return;
     if (!(await waitWhilePaused(run.id, signal))) return;
-    const messages = loadConversationMessages(run.conversation_id, agentSystemPrompt);
     emitEvent(run.id, 'model_start', { model, cycle, step: step + 1, segment: `${cycle}:${step + 1}` });
     const result = await streamCompletion({
       model,
@@ -264,6 +316,7 @@ async function executeAgentTurn(run, signal, cycle = 1) {
       onToken: (token) => emitEvent(run.id, 'token', { token, model, cycle, segment: `${cycle}:${step + 1}` })
     });
 
+    if (result.usage) emitEvent(run.id, 'model_usage', { model, cycle, step: step + 1, ...result.usage });
     appendMessage({
       conversationId: run.conversation_id,
       runId: run.id,
@@ -271,6 +324,11 @@ async function executeAgentTurn(run, signal, cycle = 1) {
       content: result.content,
       metadata: result.toolCalls.length ? { tool_calls: result.toolCalls } : null
     });
+    messages.push(canonicalMessage({
+      role: 'assistant',
+      content: result.content,
+      ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {})
+    }));
 
     if (!result.toolCalls.length) {
       emitEvent(run.id, 'assistant_message', { content: result.content, model, cycle, segment: `${cycle}:${step + 1}` });
@@ -326,6 +384,7 @@ async function executeAgentTurn(run, signal, cycle = 1) {
         content: outputText,
         metadata: { tool_call_id: call.id, name: toolName }
       });
+      messages.push(canonicalMessage({ role: 'tool', tool_call_id: call.id, name: toolName, content: outputText }));
       emitEvent(run.id, 'tool_end', {
         id: call.id,
         name: toolName,
@@ -348,28 +407,58 @@ async function runChat(run, signal) {
     signal,
     onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model, segment: 'chat' })
   });
+  if (result.usage) emitEvent(run.id, 'model_usage', { model: run.executor_model, ...result.usage });
   appendMessage({ conversationId: run.conversation_id, runId: run.id, role: 'assistant', content: result.content });
   emitEvent(run.id, 'assistant_message', { content: result.content, model: run.executor_model });
 }
 
+// Reviewer context is append-only per run: system + goal once, then only
+// the new evidence since the last review is appended. Rebuilding a
+// sliced "recent messages" prompt each cycle shifted the prefix and
+// destroyed cached input for the reviewer model too.
+const reviewerContexts = new Map();
+
 async function reviewPersistentWork(run, signal) {
-  const recent = getMessages(run.conversation_id, 55).map((item) => ({
-    role: item.role,
-    content: (item.content || '').slice(-4500)
-  }));
-  const messages = [
-    { role: 'system', content: persistentReviewerPrompt },
-    {
+  let context = reviewerContexts.get(run.id);
+  if (!context) {
+    context = {
+      lastSeq: 0,
+      messages: [
+        { role: 'system', content: persistentReviewerPrompt },
+        {
+          role: 'user',
+          content: `Goal: ${run.prompt}\n\nDeadline: ${run.expires_at}\n\nReview the work and evidence appended below. Decide whether the goal is complete or the executor should continue. Tool outputs include real command/test results.`
+        }
+      ]
+    };
+    reviewerContexts.set(run.id, context);
+  }
+  const delta = getMessagesAfter(run.conversation_id, context.lastSeq);
+  if (delta.length) {
+    context.lastSeq = delta[delta.length - 1].seq;
+    const evidence = delta.map((item) => ({
+      role: item.role,
+      content: String(item.content || '').slice(0, 4500)
+    }));
+    context.messages.push({
       role: 'user',
-      content: `Goal: ${run.prompt}\n\nDeadline: ${run.expires_at}\n\nReview the current work and evidence below. Decide whether the goal is complete or the executor should continue. Tool outputs include real command/test results.\n\nConversation and recent progress:\n${safeJson(recent, 46000)}`
-    }
-  ];
+      content: `New evidence since last review:\n${safeJson(evidence, 60000)}`
+    });
+  }
+  const compacted = compactHistory(context.messages.slice(1), {
+    overheadTokens: estimateTokens(persistentReviewerPrompt),
+    thresholdTokens: compactionThresholdTokens()
+  });
+  if (compacted.compacted) {
+    context.messages = [context.messages[0], ...compacted.messages];
+  }
   const result = await streamCompletion({
     model: run.reviewer_model,
-    messages,
+    messages: context.messages,
     responseFormat: { type: 'json_object' },
     signal
   });
+  if (result.usage) emitEvent(run.id, 'model_usage', { model: run.reviewer_model, reviewer: true, ...result.usage });
   let parsed;
   try {
     parsed = JSON.parse(result.content);
@@ -496,6 +585,7 @@ async function performRun(run, signal) {
         emitEvent(run.id, 'sandbox_pause_error', { message: error instanceof Error ? error.message : 'Could not pause Daytona workspace.' });
       }
       subagentCounts.delete(run.id);
+      reviewerContexts.delete(run.id);
     }
   }
 }
