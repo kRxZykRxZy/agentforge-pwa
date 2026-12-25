@@ -1,4 +1,5 @@
 import ReactMarkdown from 'react-markdown';
+import { applyStreamingEvent, createStreamingState, streamingStateFromHistory, type StreamingState } from './streaming.js';
 import remarkGfm from 'remark-gfm';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
@@ -21,7 +22,7 @@ type Run = {
 };
 type LiveEvent = {
   id?: number | string; event_id?: number; type: string; created_at?: string; token?: string; model?: string; cycle?: number;
-  status?: RunStatus; name?: string; arguments?: unknown; output?: string; duration_ms?: number;
+  status?: RunStatus; segment?: string; name?: string; arguments?: unknown; output?: string; duration_ms?: number;
   success?: boolean; findings?: string[]; next_instruction?: string; confidence?: number | null;
   reason?: string; message?: string; remaining_seconds?: number; prompt?: string; [key: string]: unknown;
 };
@@ -137,6 +138,8 @@ function App() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const loadedRunRef = useRef<string | null>(null);
   const freshRunRef = useRef<string | null>(null);
+  const streamingStateRef = useRef<StreamingState>(createStreamingState());
+  const resetStreaming = () => { streamingStateRef.current = createStreamingState(); setStreamingText(''); };
 
   const availableModels = useMemo(() => models.length ? models : [
     { id: 'glm-5.3-flash' }, { id: 'deepseek-v4-flash' }
@@ -263,7 +266,7 @@ function App() {
     if (loadedRunRef.current === currentRun.id) return;
     loadedRunRef.current = currentRun.id;
     streamRef.current?.close();
-    setEvents([]); setStreamingText('');
+    setEvents([]); resetStreaming();
     let cancelled = false;
     let socket: WebSocket | null = null;
     let reconnectTimer: number | undefined;
@@ -274,17 +277,22 @@ function App() {
     const applyEvent = (event: LiveEvent) => {
       const eventId = Number(event.event_id ?? event.id ?? 0);
       if (eventId) after = Math.max(after, eventId);
-      setEvents(old => eventId && old.some(item => Number(item.event_id ?? item.id) === eventId) ? old : [...old.slice(-399), event]);
-      if (event.type === 'token' && typeof event.token === 'string') setStreamingText(old => old + event.token);
+      // Dedupe by event_id BEFORE applying: replayed token events on
+      // reconnect must not append their text a second time. Segment
+      // boundaries clear the generating bubble (finished segments are
+      // shown as saved messages), so prior segments never repeat.
+      if (!applyStreamingEvent(streamingStateRef.current, event)) return;
+      setStreamingText(streamingStateRef.current.text);
+      setEvents(old => [...old.slice(-399), event]);
       if (event.type === 'round' && typeof event.iteration === 'number') setCurrentRun(old => old ? { ...old, iteration: event.iteration as number } : old);
       if (event.type === 'status' && event.status) {
         setCurrentRun(old => old ? { ...old, status: event.status as RunStatus } : old);
         if (['completed', 'failed', 'cancelled'].includes(event.status)) {
           terminal = true; socket?.close(); loadMessages(currentRun.conversation_id).catch(() => undefined);
-          loadRuns().catch(() => undefined); loadConversations().catch(() => undefined); loadTree().catch(() => undefined); setStreamingText('');
+          loadRuns().catch(() => undefined); loadConversations().catch(() => undefined); loadTree().catch(() => undefined);
         }
       }
-      if (event.type === 'assistant_message' || event.type === 'complete') { loadMessages(currentRun.conversation_id).catch(() => undefined); setStreamingText(''); }
+      if (event.type === 'assistant_message' || event.type === 'complete' || event.type === 'tool_start') { loadMessages(currentRun.conversation_id).catch(() => undefined); }
       if (event.type === 'error') setError(String(event.message || 'Run failed.'));
     };
     const connect = async () => {
@@ -292,6 +300,8 @@ function App() {
         try {
           const history = await jsonFetch<{ events: LiveEvent[]; lastEventId: number }>('/api/runs/' + currentRun.id + '/events/history');
           if (cancelled) return; setEvents(history.events); after = history.lastEventId;
+          streamingStateRef.current = streamingStateFromHistory(history.events);
+          setStreamingText(streamingStateRef.current.text);
           const latestStatus = [...history.events].reverse().find(event => event.type === 'status' && event.status)?.status;
           if (latestStatus) setCurrentRun(old => old ? { ...old, status: latestStatus as RunStatus } : old);
           if (latestStatus && ['completed', 'failed', 'cancelled'].includes(latestStatus)) { loadMessages(currentRun.conversation_id).catch(() => undefined); return; }
@@ -335,7 +345,7 @@ function App() {
     event?.preventDefault();
     const value = prompt.trim();
     if (!value || !status?.apiKeyReady) return;
-    setError(''); setPrompt(''); setStreamingText('');
+    setError(''); setPrompt(''); resetStreaming();
     try {
       const body: Record<string, unknown> = { mode, prompt: value, conversationId };
       if (mode === 'chat') body.model = chatModel;
@@ -412,13 +422,13 @@ function App() {
     freshRunRef.current = null;
     setConversationId(conversation.id); setMode(conversation.mode); setView('workspace'); setMobileNav(false);
     const lastRun = runs.find(run => run.conversation_id === conversation.id) || null;
-    if (lastRun?.id !== currentRun?.id) { setStreamingText(''); setEvents([]); setCurrentRun(lastRun); }
+    if (lastRun?.id !== currentRun?.id) { resetStreaming(); setEvents([]); setCurrentRun(lastRun); }
     if (lastRun) localStorage.setItem('agentforge:lastRun', lastRun.id);
   };
 
   const newConversation = async () => {
     streamRef.current?.close(); streamRef.current = null; loadedRunRef.current = null; freshRunRef.current = null;
-    setCurrentRun(null); setMessages([]); setEvents([]); setStreamingText(''); setPrompt(''); setError(''); setView('workspace'); setMobileNav(false);
+    setCurrentRun(null); setMessages([]); setEvents([]); resetStreaming(); setPrompt(''); setError(''); setView('workspace'); setMobileNav(false);
     localStorage.removeItem('agentforge:conversation'); localStorage.removeItem('agentforge:lastRun');
     try {
       const result = await jsonFetch<{ conversation: Conversation }>('/api/conversations', {
@@ -441,7 +451,7 @@ function App() {
     setCurrentRun(null);
     setMessages([]);
     setEvents([]);
-    setStreamingText('');
+    resetStreaming();
     setPrompt('');
     setError('');
     setMode(nextMode);

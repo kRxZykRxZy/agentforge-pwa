@@ -255,13 +255,13 @@ async function executeAgentTurn(run, signal, cycle = 1) {
     if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return;
     if (!(await waitWhilePaused(run.id, signal))) return;
     const messages = loadConversationMessages(run.conversation_id, agentSystemPrompt);
-    emitEvent(run.id, 'model_start', { model, cycle, step: step + 1 });
+    emitEvent(run.id, 'model_start', { model, cycle, step: step + 1, segment: `${cycle}:${step + 1}` });
     const result = await streamCompletion({
       model,
       messages,
       tools: TOOL_DEFINITIONS,
       signal,
-      onToken: (token) => emitEvent(run.id, 'token', { token, model, cycle })
+      onToken: (token) => emitEvent(run.id, 'token', { token, model, cycle, segment: `${cycle}:${step + 1}` })
     });
 
     appendMessage({
@@ -273,7 +273,7 @@ async function executeAgentTurn(run, signal, cycle = 1) {
     });
 
     if (!result.toolCalls.length) {
-      emitEvent(run.id, 'assistant_message', { content: result.content, model, cycle });
+      emitEvent(run.id, 'assistant_message', { content: result.content, model, cycle, segment: `${cycle}:${step + 1}` });
       return;
     }
 
@@ -346,7 +346,7 @@ async function runChat(run, signal) {
     model: run.executor_model,
     messages,
     signal,
-    onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model })
+    onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model, segment: 'chat' })
   });
   appendMessage({ conversationId: run.conversation_id, runId: run.id, role: 'assistant', content: result.content });
   emitEvent(run.id, 'assistant_message', { content: result.content, model: run.executor_model });
