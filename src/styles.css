@@ -278,6 +278,11 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .environment-card-footer { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:13px; padding-top:11px; border-top:1px solid var(--border-soft); color:var(--muted); font-size:9px; }
 .danger-button { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:30px; padding:0 10px; border:1px solid rgba(255,126,141,.28); border-radius:7px; background:rgba(255,126,141,.07); color:#f29aa4; font-size:10px; }
 .danger-button:hover:not(:disabled) { border-color:rgba(255,126,141,.55); background:rgba(255,126,141,.13); }
+.sandbox-limit-banner { align-items:center; gap:10px; }
+.sandbox-limit-banner span { flex:1; }
+.environments-page .sandbox-limit-banner { margin:0 0 14px; }
+.environment-state.archived { color:#c4a7e8; border-color:#45335e; background:#1d1629; }
+.environment-state.archived i { background:#c4a7e8; }
 @media (max-width:600px) { .environment-summary { gap:6px; } .environment-summary > div { padding:10px; } .environment-summary strong { font-size:19px; } .environment-card { padding:11px; } .environment-card-footer { align-items:flex-start; flex-direction:column; } .environment-card-footer .danger-button { width:100%; } .environment-state { font-size:9px; } }
 
 .recent-caption-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

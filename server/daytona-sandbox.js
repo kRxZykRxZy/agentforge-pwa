@@ -132,6 +132,95 @@ export async function prepareSandboxReplacingBashless(sandbox, {
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const defaultSuffix = () => randomBytes(3).toString('hex');
 
+// --- Sandbox limit -------------------------------------------------------
+// Hard cap on AgentForge sandboxes in total. Stopped, paused and archived
+// sandboxes still exist (and still hold disk), so they count; only
+// destroyed/deleted ones are gone. Creating past the cap is refused with
+// a SandboxLimitError so the UI can ask the user to delete one first.
+export const MAX_DAYTONA_SANDBOXES = 3;
+
+export function sandboxLimitFromEnv(env = process.env) {
+  const value = Number(env.DAYTONA_MAX_SANDBOXES ?? MAX_DAYTONA_SANDBOXES);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : MAX_DAYTONA_SANDBOXES;
+}
+
+const GONE_STATES = new Set(['destroyed', 'deleted']);
+
+export function isCountedSandbox(sandbox) {
+  if (!sandbox) return false;
+  if (!String(sandbox.name || '').startsWith('agentforge-')) return false;
+  return !GONE_STATES.has(String(sandbox.state || '').toLowerCase());
+}
+
+export function countedSandboxes(sandboxes) {
+  return (sandboxes || []).filter(isCountedSandbox);
+}
+
+export class SandboxLimitError extends Error {
+  constructor(count, max, environments = []) {
+    super(
+      `Sandbox limit reached: ${count}/${max} Daytona sandboxes already exist ` +
+      '(stopped, paused and archived sandboxes count too). ' +
+      'Delete one in Environments, then try again.'
+    );
+    this.name = 'SandboxLimitError';
+    this.code = 'SANDBOX_LIMIT_REACHED';
+    this.statusCode = 409;
+    this.count = count;
+    this.max = max;
+    this.environments = environments;
+  }
+}
+
+export function assertSandboxLimit(sandboxes, max = MAX_DAYTONA_SANDBOXES) {
+  const counted = countedSandboxes(sandboxes);
+  if (counted.length >= max) {
+    throw new SandboxLimitError(counted.length, max, counted.map((sandbox) => ({
+      id: sandbox.id, name: sandbox.name, state: sandbox.state || 'unknown'
+    })));
+  }
+  return { count: counted.length, max, remaining: max - counted.length, atLimit: false };
+}
+
+export function sandboxLimitInfo(sandboxes, max = MAX_DAYTONA_SANDBOXES) {
+  const count = countedSandboxes(sandboxes).length;
+  return { count, max, remaining: Math.max(0, max - count), atLimit: count >= max };
+}
+
+// Delete a sandbox whatever state it is in. Started sandboxes are stopped
+// first (Daytona can refuse to delete a running sandbox), already-gone
+// sandboxes are success, and a delete that times out while destroying is
+// verified by re-reading state instead of reported as a failure — the old
+// code surfaced that timeout as an error and the sandbox stayed listed,
+// so Delete looked broken.
+export async function deleteSandboxCompletely(sandbox, {
+  stopTimeoutSeconds = 120,
+  deleteTimeoutSeconds = 180,
+  refresh = null
+} = {}) {
+  const state = () => String(sandbox.state || '').toLowerCase();
+  if (GONE_STATES.has(state())) return { deleted: true, alreadyGone: true };
+  if (state() === 'started' && typeof sandbox.stop === 'function') {
+    await sandbox.stop(stopTimeoutSeconds).catch(() => undefined);
+    await Promise.resolve().then(() => sandbox.refreshData?.()).catch(() => undefined);
+  }
+  try {
+    await sandbox.delete(deleteTimeoutSeconds, true);
+    return { deleted: true, alreadyGone: false };
+  } catch (error) {
+    if (daytonaErrorStatus(error) === 404) return { deleted: true, alreadyGone: true };
+    // Verify before failing: deletion may have been accepted and the
+    // sandbox may already be destroying/destroyed.
+    if (!refresh) throw error;
+    const current = await refresh().catch(() => null);
+    const currentState = String(current?.state || '').toLowerCase();
+    if (!current || GONE_STATES.has(currentState) || ['destroying', 'deleting'].includes(currentState)) {
+      return { deleted: true, alreadyGone: !current, destroying: ['destroying', 'deleting'].includes(currentState) };
+    }
+    throw error;
+  }
+}
+
 /**
  * Return the conversation's existing sandbox, or create one.
  * `createParams(name)` builds the Daytona create payload for a given name.
@@ -142,7 +231,8 @@ export async function getOrCreateConversationSandbox(daytona, conversationId, cr
   suffix = defaultSuffix,
   lookupAttempts = 3,
   maxCreateAttempts = 4,
-  excludeIds = []
+  excludeIds = [],
+  beforeCreate = null
 } = {}) {
   const base = sandboxBaseName(conversationId);
 
@@ -161,6 +251,9 @@ export async function getOrCreateConversationSandbox(daytona, conversationId, cr
       ? base
       : `${base}-${suffix()}`;
     if (takenNames.has(name)) continue;
+    // Limit gate runs only when actually creating (reuse above is free),
+    // and before every attempt so a conflict retry cannot slip past it.
+    if (beforeCreate) await beforeCreate();
     try {
       const sandbox = await daytona.create(createParams(name), { timeout: 600 });
       return { sandbox, reused: false, name };

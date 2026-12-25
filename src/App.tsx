@@ -34,6 +34,7 @@ type ContextUsage = { estimatedTokens: number; thresholdTokens: number; percent:
 type SandboxResources = { state: string; resources: { cpuLoadPercent: number; ramUsedMb: number; ramTotalMb: number; ramPercent: number; diskUsedMb: number; diskTotalMb: number; diskPercent: number } | null };
 type Todo = { title: string; status: 'pending' | 'in_progress' | 'done' };
 type Environment = { id: string; name: string; state: string; createdAt?: string | null; conversationId?: string | null; conversationTitle?: string | null; mode?: Mode | null; managed: boolean };
+type SandboxLimit = { count: number; max: number; remaining: number; atLimit: boolean };
 type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }> };
 type StatusInfo = {
   requiresAuth: boolean; authenticated: boolean; apiKeyReady: boolean; providerBaseUrl: string;
@@ -123,6 +124,8 @@ function App() {
   const [resources, setResources] = useState<SandboxResources | null>(null);
   const [notificationsOn, setNotificationsOn] = useState(() => localStorage.getItem('agentforge:notifications') === 'on');
   const [environments, setEnvironments] = useState<Environment[]>([]);
+  const [sandboxLimit, setSandboxLimit] = useState<SandboxLimit | null>(null);
+  const [sandboxLimitDismissed, setSandboxLimitDismissed] = useState(false);
   const [environmentsLoading, setEnvironmentsLoading] = useState(false);
   const [deletingEnvironment, setDeletingEnvironment] = useState<string | null>(null);
   const [currentRun, setCurrentRun] = useState<Run | null>(null);
@@ -199,7 +202,11 @@ function App() {
 
   const loadEnvironments = useCallback(async () => {
     setEnvironmentsLoading(true);
-    try { const result = await jsonFetch<{ environments: Environment[] }>('/api/environments'); setEnvironments(result.environments); }
+    try {
+      const result = await jsonFetch<{ environments: Environment[]; limit?: SandboxLimit }>('/api/environments');
+      setEnvironments(result.environments);
+      if (result.limit) setSandboxLimit(result.limit);
+    }
     catch (err) { setError(err instanceof Error ? err.message : 'Could not load environments.'); }
     finally { setEnvironmentsLoading(false); }
   }, []);
@@ -209,6 +216,11 @@ function App() {
     setDeletingEnvironment(environment.id);
     try {
       await jsonFetch('/api/environments/' + encodeURIComponent(environment.id), { method: 'DELETE' });
+      // Remove immediately: a destroying sandbox can still appear in a
+      // fresh list for a few seconds, which made Delete look broken.
+      setEnvironments(old => old.filter(item => item.id !== environment.id));
+      setSandboxLimit(old => old ? { ...old, count: Math.max(0, old.count - 1), remaining: Math.min(old.max, old.remaining + 1), atLimit: old.count - 1 >= old.max } : old);
+      setSandboxLimitDismissed(false);
       await loadEnvironments();
       if (environment.conversationId === conversationId) { setTree([]); setSelectedFile(''); setFileContent(''); setRunnerState('offline'); }
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not delete sandbox.'); }
@@ -346,6 +358,10 @@ function App() {
       }
       if (event.type === 'assistant_message' || event.type === 'complete' || event.type === 'tool_start') { loadMessages(currentRun.conversation_id).catch(() => undefined); }
       if (event.type === 'error') setError(String(event.message || 'Run failed.'));
+      if (event.type === 'notification' && event.kind === 'sandbox_limit') {
+        setSandboxLimitDismissed(false);
+        loadEnvironments().catch(() => undefined);
+      }
       if (event.type === 'notification' && localStorage.getItem('agentforge:notifications') === 'on' && 'Notification' in window && Notification.permission === 'granted') {
         new Notification(String(event.title || 'AgentForge'), { body: String(event.message || '') });
       }
@@ -598,7 +614,7 @@ function App() {
           <div className="nav-caption secondary-caption">ENVIRONMENT</div>
           <button className={`nav-item ${view === 'files' ? 'active' : ''}`} onClick={() => { setView('files'); setMobileNav(false); loadTree(); }}><Folder size={17} /> Files</button>
           <button className={`nav-item ${view === 'activity' ? 'active' : ''}`} onClick={() => { setView('activity'); setMobileNav(false); }}><Activity size={17} /> Activity</button>
-          <button className={`nav-item ${view === 'environments' ? 'active' : ''}`} onClick={() => { setView('environments'); setMobileNav(false); loadEnvironments(); }}><Server size={17} /> Environments <span className="nav-pill">{environments.length}</span></button>
+          <button className={`nav-item ${view === 'environments' ? 'active' : ''}`} onClick={() => { setView('environments'); setMobileNav(false); loadEnvironments(); }}><Server size={17} /> Environments <span className="nav-pill">{sandboxLimit ? sandboxLimit.count + '/' + sandboxLimit.max : environments.length}</span></button>
           <div className="nav-caption recent-caption recent-caption-row"><span>RECENT WORKSPACES</span>{conversations.length > 0 && <button className="delete-chats-button" onClick={deleteAllChats} disabled={deletingChat === 'all'} title="Delete all chats"><Trash2 size={12} /> {deletingChat === 'all' ? 'Deleting…' : 'Delete chats'}</button>}</div>
           <div className="recent-list">{conversations.map(conversation => <div key={conversation.id} className={`recent-item ${conversationId === conversation.id ? 'active' : ''}`}><button className="recent-open" onClick={() => openConversation(conversation)}><span className={`recent-mode ${conversation.mode}`}>{conversation.mode === 'chat' ? <MessageSquare size={13} /> : conversation.mode === 'agent' ? <Bot size={13} /> : <Clock3 size={13} />}</span><span className="recent-title">{conversation.title}</span></button><button className="recent-delete" onClick={() => deleteChat(conversation)} disabled={deletingChat === conversation.id} title="Delete chat" aria-label={'Delete chat ' + conversation.title}><Trash2 size={12} /></button></div>)}{!conversations.length && <div className="recent-empty">Your conversations will show here.</div>}</div>
         </div>
@@ -628,6 +644,7 @@ function App() {
 
         {!status?.apiKeyReady && <div className="setup-banner"><div className="setup-icon"><Settings2 size={18} /></div><div><strong>Connect FreeInference to start</strong><p>Add <code>FREEINFERENCE_API_KEY</code> to the backend environment in <code>.env</code>, then restart the containers.</p></div><a href="https://freeinference.org" target="_blank" rel="noreferrer">Get an API key <ArrowUpRight size={14} /></a></div>}
         {error && <div className="error-banner"><span>{error}</span><button onClick={() => setError('')}><X size={15} /></button></div>}
+        {sandboxLimit?.atLimit && !sandboxLimitDismissed && view !== 'environments' && <div className="error-banner sandbox-limit-banner"><span>Sandbox limit reached: {sandboxLimit.count}/{sandboxLimit.max} sandboxes exist (stopped/paused/archived count too). Delete one to create another.</span><button className="secondary-button" onClick={() => { setView('environments'); loadEnvironments(); }}>Delete a sandbox</button><button onClick={() => setSandboxLimitDismissed(true)} aria-label="Dismiss sandbox limit warning"><X size={15} /></button></div>}
 
         {view === 'files' ? (
           <section className="files-layout">
@@ -643,11 +660,12 @@ function App() {
         ) : view === 'environments' ? (
           <section className="activity-page environments-page">
             <div className="page-title-row"><div><div className="eyebrow">DAYTONA MANAGEMENT</div><h1>Environments</h1><p>Inspect AgentForge sandboxes and permanently delete sandboxes you no longer need.</p></div><button className="secondary-button" onClick={loadEnvironments} disabled={environmentsLoading}><RefreshCw size={15} /> {environmentsLoading ? 'Refreshing…' : 'Refresh'}</button></div>
-            <div className="environment-summary"><div><span>Total environments</span><strong>{environments.length}</strong></div><div><span>Running</span><strong>{environments.filter(item => item.state === 'started' || item.state === 'running').length}</strong></div><div><span>Stopped / paused</span><strong>{environments.filter(item => item.state === 'stopped' || item.state === 'paused').length}</strong></div></div>
+            <div className="environment-summary"><div><span>Sandboxes (limit {sandboxLimit?.max ?? 3})</span><strong>{sandboxLimit ? sandboxLimit.count + '/' + sandboxLimit.max : environments.length}</strong></div><div><span>Running</span><strong>{environments.filter(item => item.state === 'started' || item.state === 'running').length}</strong></div><div><span>Stopped / paused / archived</span><strong>{environments.filter(item => ['stopped', 'paused', 'archived'].includes(item.state)).length}</strong></div></div>
+            {sandboxLimit?.atLimit && <div className="error-banner sandbox-limit-banner"><span>Limit reached ({sandboxLimit.count}/{sandboxLimit.max}). New Agent/Persistent chats cannot create a sandbox until you delete one below. Stopped, paused and archived sandboxes count toward the limit.</span></div>}
             <div className="environment-list">
               {environments.map(environment => <article className="environment-card" key={environment.id}>
                 <div className="environment-card-main"><div className="environment-icon"><Server size={18} /></div><div className="environment-info"><strong>{environment.conversationTitle || environment.name}</strong><small>{environment.name} · {environment.mode || 'unlinked'}</small><code>{environment.id}</code></div><span className={'environment-state ' + environment.state}><i />{environment.state}</span></div>
-                <div className="environment-card-footer"><span>{environment.createdAt ? 'Created ' + new Date(environment.createdAt).toLocaleString() : 'Creation time unavailable'}</span><button className="danger-button" onClick={() => deleteEnvironment(environment)} disabled={deletingEnvironment === environment.id}><Trash2 size={14} />{deletingEnvironment === environment.id ? 'Deleting…' : 'Delete sandbox'}</button></div>
+                <div className="environment-card-footer"><span>{environment.createdAt ? 'Created ' + new Date(environment.createdAt).toLocaleString() : 'Creation time unavailable'}</span><button className="danger-button" onClick={() => deleteEnvironment(environment)} disabled={deletingEnvironment === environment.id || ['destroying', 'deleting'].includes(environment.state)}><Trash2 size={14} />{deletingEnvironment === environment.id || ['destroying', 'deleting'].includes(environment.state) ? 'Deleting…' : 'Delete sandbox'}</button></div>
               </article>)}
               {!environments.length && <div className="empty-state"><Server size={25} /><h3>No environments found</h3><p>Agent and Persistent conversations create Daytona environments when first used.</p></div>}
             </div>

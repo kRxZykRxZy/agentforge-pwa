@@ -275,3 +275,74 @@ test('container IP errors are detected for restart/replace recovery', async () =
   assert.equal(isContainerIpError(new Error('session not found')), false);
   assert.equal(isContainerIpError(new Error('quota exceeded')), false);
 });
+
+test('sandbox limit counts stopped/paused/archived, ignores destroyed and foreign', async () => {
+  const { assertSandboxLimit, sandboxLimitInfo, SandboxLimitError } = await import('../server/daytona-sandbox.js');
+  const list = [
+    { id: '1', name: 'agentforge-a', state: 'started' },
+    { id: '2', name: 'agentforge-b', state: 'stopped' },
+    { id: '3', name: 'agentforge-c', state: 'paused' },
+    { id: '4', name: 'agentforge-d', state: 'archived' },
+    { id: '5', name: 'agentforge-e', state: 'destroyed' },
+    { id: '6', name: 'other-app', state: 'started' }
+  ];
+  assert.deepEqual(sandboxLimitInfo(list, 3), { count: 4, max: 3, remaining: 0, atLimit: true });
+  assert.throws(() => assertSandboxLimit(list, 3), (error) =>
+    error instanceof SandboxLimitError && error.code === 'SANDBOX_LIMIT_REACHED'
+    && error.count === 4 && /Delete one in Environments/.test(error.message));
+  assert.deepEqual(assertSandboxLimit(list.slice(0, 2), 3), { count: 2, max: 3, remaining: 1, atLimit: false });
+});
+
+test('beforeCreate limit gate blocks creation but not reuse', async () => {
+  const { SandboxLimitError } = await import('../server/daytona-sandbox.js');
+  const gate = async () => { throw new SandboxLimitError(3, 3, []); };
+  const empty = mockDaytona({ existing: [] });
+  await assert.rejects(
+    getOrCreateConversationSandbox(empty, CONVERSATION, params, { sleep: noSleep, beforeCreate: gate }),
+    (error) => error.code === 'SANDBOX_LIMIT_REACHED');
+  assert.equal(empty.calls.create.length, 0);
+  const existing = { id: 'sb-1', name: BASE, state: 'archived', labels: { app: 'agentforge', conversation: CONVERSATION } };
+  const withExisting = mockDaytona({ existing: [existing] });
+  const reused = await getOrCreateConversationSandbox(withExisting, CONVERSATION, params, { sleep: noSleep, beforeCreate: gate });
+  assert.equal(reused.reused, true);
+});
+
+test('deleteSandboxCompletely stops started, tolerates gone and destroying', async () => {
+  const { deleteSandboxCompletely } = await import('../server/daytona-sandbox.js');
+  const calls = [];
+  const started = {
+    id: 's1', name: 'agentforge-a', state: 'started',
+    async stop() { calls.push('stop'); this.state = 'stopped'; },
+    async refreshData() {},
+    async delete() { calls.push('delete'); this.state = 'destroyed'; }
+  };
+  assert.deepEqual(await deleteSandboxCompletely(started), { deleted: true, alreadyGone: false });
+  assert.deepEqual(calls, ['stop', 'delete']);
+
+  const gone = { id: 's2', name: 'agentforge-b', state: 'destroyed', async delete() { throw new Error('should not call'); } };
+  assert.deepEqual(await deleteSandboxCompletely(gone), { deleted: true, alreadyGone: true });
+
+  const timeout = {
+    id: 's3', name: 'agentforge-c', state: 'paused',
+    async delete() { throw new Error('delete timed out'); }
+  };
+  const result = await deleteSandboxCompletely(timeout, {
+    refresh: async () => ({ id: 's3', state: 'destroying' })
+  });
+  assert.equal(result.deleted, true);
+  assert.equal(result.destroying, true);
+
+  const notFound = {
+    id: 's4', name: 'agentforge-d', state: 'archived',
+    async delete() { throw Object.assign(new Error('not found'), { statusCode: 404 }); }
+  };
+  assert.deepEqual(await deleteSandboxCompletely(notFound), { deleted: true, alreadyGone: true });
+
+  const realFailure = {
+    id: 's5', name: 'agentforge-e', state: 'stopped',
+    async delete() { throw new Error('permission denied'); }
+  };
+  await assert.rejects(
+    deleteSandboxCompletely(realFailure, { refresh: async () => ({ id: 's5', state: 'stopped' }) }),
+    /permission denied/);
+});

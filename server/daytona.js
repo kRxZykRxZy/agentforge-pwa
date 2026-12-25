@@ -3,7 +3,9 @@ import { buildWorkspaceImage, isMissingBashError, safeDaytonaDetail, WORKSPACE_S
 import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
 import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
-import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless, ensureShellSession, executeSessionCommandWithRecovery, withDeadline, enqueueSessionCommand, isCommandTimeoutError, isContainerIpError, recoverWedgedSession } from './daytona-sandbox.js';
+import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless, ensureShellSession, executeSessionCommandWithRecovery, withDeadline, enqueueSessionCommand, isCommandTimeoutError, isContainerIpError, recoverWedgedSession, assertSandboxLimit, sandboxLimitInfo, sandboxLimitFromEnv, deleteSandboxCompletely, SandboxLimitError } from './daytona-sandbox.js';
+
+export { SandboxLimitError };
 
 // Daytona v0 (daytona.io / app.daytona.io) — NOT the v2 platform at
 // daytona.com. The configured DAYTONA_API_KEY is a daytona.io organization
@@ -92,6 +94,28 @@ function friendlyDaytonaError(error, stage) {
     return new Error('Daytona denied sandbox access (HTTP 403). The API key needs write:sandboxes permission in its organization.');
   }
   return error;
+}
+
+// Serialize sandbox creation globally so two conversations cannot both
+// pass the limit check and create a 4th sandbox at the same time.
+let creationChain = Promise.resolve();
+function withSandboxCreationLock(callback) {
+  const run = creationChain.catch(() => undefined).then(callback);
+  creationChain = run.catch(() => undefined);
+  return run;
+}
+
+async function listAllSandboxes(daytona) {
+  const sandboxes = [];
+  for await (const sandbox of daytona.list()) sandboxes.push(sandbox);
+  return sandboxes;
+}
+
+// Throws SandboxLimitError when 3 AgentForge sandboxes already exist in
+// any state (started/stopped/paused/archived/...). Reusing an existing
+// sandbox never calls this.
+async function assertCanCreateSandbox(daytona) {
+  return assertSandboxLimit(await listAllSandboxes(daytona), sandboxLimitFromEnv());
 }
 
 async function withConversationLock(conversationId, callback) {
@@ -241,7 +265,10 @@ export async function getConversationEnvironment(conversationId) {
       // link was lost (failed setup, snapshot restore, concurrent create)
       // instead of failing with "Sandbox with name ... already exists".
       // This path is shared by Agent and Persistent modes.
-      const result = await getOrCreateConversationSandbox(daytona, conversationId, createParams);
+      const result = await withSandboxCreationLock(() =>
+        getOrCreateConversationSandbox(daytona, conversationId, createParams, {
+          beforeCreate: () => assertCanCreateSandbox(daytona)
+        }));
       sandbox = result.sandbox;
       if (result.reused) {
         console.warn('[Daytona] reusing existing sandbox for conversation', { name: result.name, mode: row.mode });
@@ -308,13 +335,20 @@ export async function getConversationEnvironment(conversationId) {
         console.warn('[Daytona] sandbox unusable (bash/container IP); replacing it', { sandboxId: broken.id, state: broken.state, excluded: excludeIds.length });
         contexts.delete(conversationId);
         stage = 'replace_bashless_sandbox';
-        const result = await getOrCreateConversationSandbox(daytona, conversationId, createParams, { excludeIds });
+        // Delete the broken sandbox FIRST: it counts toward the 3-sandbox
+        // limit, so creating the replacement before deleting it would be
+        // refused (or briefly exceed the cap) when already at the limit.
+        await deleteSandboxCompletely(broken, {
+          refresh: () => daytona.get(broken.id)
+        }).catch(() => undefined);
+        const result = await withSandboxCreationLock(() =>
+          getOrCreateConversationSandbox(daytona, conversationId, createParams, {
+            excludeIds,
+            beforeCreate: () => assertCanCreateSandbox(daytona)
+          }));
         setConversationSandbox(conversationId, result.sandbox.id, null);
         row.daytona_sandbox_id = result.sandbox.id;
         row.daytona_session_id = null;
-        // Best effort: don't leave the unusable sandbox eating quota or
-        // being handed back by a later reuse lookup.
-        broken.delete?.(120, true).catch(() => undefined);
         return result.sandbox;
       }
     });
@@ -546,10 +580,15 @@ export async function listManagedEnvironments() {
   const linked = new Map(db.prepare('SELECT id, title, mode, daytona_sandbox_id, updated_at FROM conversations WHERE daytona_sandbox_id IS NOT NULL').all()
     .map((row) => [row.daytona_sandbox_id, row]));
   const environments = [];
+  const all = [];
   // v0 list() is an async iterator over every sandbox in the organization.
   for await (const sandbox of daytona.list()) {
+      all.push(sandbox);
       const name = String(sandbox.name || '');
       if (!name.startsWith('agentforge-')) continue;
+      // Destroyed/deleted sandboxes are gone; listing them made Delete
+      // look broken (the card stayed after a successful delete).
+      if (['destroyed', 'deleted'].includes(String(sandbox.state || '').toLowerCase())) continue;
       const conversation = linked.get(sandbox.id) || null;
       environments.push({
         id: sandbox.id,
@@ -563,27 +602,48 @@ export async function listManagedEnvironments() {
         managed: Boolean(conversation)
       });
   }
-  return environments.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  environments.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  return { environments, limit: sandboxLimitInfo(all, sandboxLimitFromEnv()) };
   } catch (error) { throw friendlyDaytonaError(error, 'list_environments'); }
 }
 
 export async function deleteManagedEnvironment(sandboxId) {
   try {
-  const sandbox = await getClient().get(sandboxId);
+  const daytona = getClient();
+  const linked = db.prepare('SELECT id FROM conversations WHERE daytona_sandbox_id = ?').get(sandboxId);
+  const clearLink = () => {
+    if (linked) {
+      contexts.delete(linked.id);
+      setConversationSandbox(linked.id, null, null);
+    }
+  };
+  let sandbox;
+  try {
+    sandbox = await daytona.get(sandboxId);
+  } catch (error) {
+    // Already gone (deleted in Daytona dashboard / earlier delete): that
+    // is success, and the stale DB link must not keep it listed.
+    if (daytonaErrorStatus(error) === 404) {
+      clearLink();
+      return { deleted: true, alreadyGone: true, sandboxId };
+    }
+    throw error;
+  }
   if (!String(sandbox.name || '').startsWith('agentforge-')) {
     throw new Error('Only AgentForge-managed Daytona sandboxes can be deleted here.');
   }
-  const linked = db.prepare('SELECT id FROM conversations WHERE daytona_sandbox_id = ?').get(sandboxId);
   if (linked) {
-    const active = db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND status IN ('queued', 'running', 'paused') LIMIT 1").get(linked.id);
-    if (active) throw new Error('Stop the active run before deleting its environment.');
+    // Only a live run blocks deletion. A paused persistent run used to
+    // block forever; deleting its sandbox is allowed and it recreates
+    // one on resume (subject to the sandbox limit).
+    const active = db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND status IN ('queued', 'running') LIMIT 1").get(linked.id);
+    if (active) throw new Error('Stop the active run before deleting its sandbox.');
   }
-  await sandbox.delete(120, true);
-  if (linked) {
-    contexts.delete(linked.id);
-    setConversationSandbox(linked.id, null, null);
-  }
-  return { deleted: true, sandboxId };
+  const result = await deleteSandboxCompletely(sandbox, {
+    refresh: () => daytona.get(sandboxId)
+  });
+  clearLink();
+  return { deleted: true, alreadyGone: Boolean(result.alreadyGone), sandboxId };
   } catch (error) { throw friendlyDaytonaError(error, 'delete_environment'); }
 }
 

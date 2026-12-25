@@ -648,10 +648,17 @@ async function performRun(run, signal) {
         ? 'Provider access denied (HTTP 403). Check the model permissions and account access for this FreeInference key.'
         : error instanceof Error ? error.message : 'Agent run failed.';
     updateRun(run.id, { status: 'failed', error: message, ended_at: new Date().toISOString(), updated_at: new Date().toISOString() });
-    if (run.mode === 'persistent') {
+    if (error?.code === 'SANDBOX_LIMIT_REACHED') {
+      emitEvent(run.id, 'notification', {
+        kind: 'sandbox_limit',
+        title: 'Sandbox limit reached',
+        message: `${error.count}/${error.max} sandboxes exist. Delete one in Environments, then try again.`,
+        count: error.count, max: error.max, environments: error.environments || []
+      });
+    } else if (run.mode === 'persistent') {
       emitEvent(run.id, 'notification', { kind: 'persistent_failed', title: 'Persistent run failed', message: message.slice(0, 200) });
     }
-    emitEvent(run.id, 'error', { message });
+    emitEvent(run.id, 'error', { message, code: error?.code || null });
     emitEvent(run.id, 'status', { status: 'failed', error: message });
   } finally {
     if (run.mode !== 'chat') {

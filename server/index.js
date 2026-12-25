@@ -172,7 +172,7 @@ app.get('/api/conversations/:id/resources', async (req, res) => {
 async function deleteConversation(id) {
   const conversation = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
   if (!conversation) return false;
-  const active = db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND status IN ('running', 'queued', 'paused') LIMIT 1").get(id);
+  const active = db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND status IN ('running', 'queued') LIMIT 1").get(id);
   if (active) throw new Error('Stop the active run before deleting this chat.');
   if (conversation.daytona_sandbox_id) {
     await deleteManagedEnvironment(conversation.daytona_sandbox_id).catch((error) => {
@@ -209,12 +209,17 @@ app.post('/api/conversations', (req, res) => {
   res.status(201).json({ conversation });
 });
 app.get('/api/environments', async (_req, res) => {
-  try { res.json({ environments: await listManagedEnvironments() }); }
+  try { res.json(await listManagedEnvironments()); }
   catch (error) { res.status(502).json({ error: error instanceof Error ? error.message : 'Could not list Daytona environments.' }); }
 });
 app.delete('/api/environments/:id', async (req, res) => {
   try { res.json(await deleteManagedEnvironment(String(req.params.id))); }
-  catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Could not delete Daytona environment.' }); }
+  catch (error) {
+    res.status(error?.statusCode || 400).json({
+      error: error instanceof Error ? error.message : 'Could not delete Daytona sandbox.',
+      code: error?.code || null
+    });
+  }
 });
 app.get('/api/runs', (_req, res) => res.json({ runs: listRuns(50) }));
 
