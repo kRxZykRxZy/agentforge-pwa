@@ -11,7 +11,7 @@ import { TOOL_DEFINITIONS, executeTool } from './tools.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { getConversationEnvironment, pauseConversationSandbox, terminateConversationCommands } from './daytona.js';
 import { enqueueFreeInference, freeInferenceQueueStats } from './freeinference-queue.js';
-import { parsePlanSteps, normaliseTodos } from './features.js';
+import { parsePlanSteps, normaliseTodos , filterChatModels } from './features.js';
 
 export { freeInferenceQueueStats };
 
@@ -40,7 +40,7 @@ export async function fetchProviderModels() {
   return enqueueFreeInference(async (signal) => {
     const client = getClient();
     const result = await client.models.list({ signal });
-    return (result.data || []).map((model) => ({ id: model.id, owned_by: model.owned_by || null }));
+    return filterChatModels(result.data || []).map((model) => ({ id: model.id, owned_by: model.owned_by || null }));
   });
 }
 
@@ -518,8 +518,10 @@ async function reviewPersistentWork(run, signal) {
   const findings = Array.isArray(parsed.findings) ? parsed.findings.slice(0, 12).map(String) : [];
   const confidence = typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)
     ? Math.max(0, Math.min(1, parsed.confidence)) : null;
-  // A completion claim must include high confidence and no outstanding findings.
-  const verifiedComplete = parsed.status === 'complete' && confidence !== null && confidence >= 0.8 && findings.length === 0;
+  // Stop when the supervisor says complete. Requiring empty findings +
+  // >=0.8 confidence made runs keep going after completion (findings are
+  // often just notes). Only a clearly low-confidence claim continues.
+  const verifiedComplete = parsed.status === 'complete' && (confidence === null || confidence >= 0.5);
   return {
     status: verifiedComplete ? 'complete' : 'continue',
     findings,
@@ -560,7 +562,7 @@ async function runPersistent(initialRun, signal) {
     appendMessage({
       conversationId: run.conversation_id,
       runId: run.id,
-      role: 'system',
+      role: 'user',
       content: `Persistent cycle ${cycle}. Continue working toward the original goal. Re-check the current workspace and latest supervisor feedback. Make concrete progress, verify it, and do not repeat completed work.`
     });
     await executeAgentTurn({ ...run, iteration: cycle }, signal, cycle);
@@ -576,10 +578,13 @@ async function runPersistent(initialRun, signal) {
       return;
     }
 
+    // Supervisor directive is APPENDED as a new tail message only; the
+    // executor's existing prompt prefix is never rewritten, so cached
+    // input keeps hitting on the next cycle.
     appendMessage({
       conversationId: run.conversation_id,
       runId: run.id,
-      role: 'system',
+      role: 'user',
       content: `Supervisor review after cycle ${cycle}:\n${review.findings.map((item) => `- ${item}`).join('\n')}\n\nNext instruction: ${review.next_instruction || 'Continue checking the goal for missing implementation and validation.'}`
     });
     await pauseConversationSandbox(run.conversation_id).catch((error) => {

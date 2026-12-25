@@ -5,13 +5,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import {
   Activity, ArrowDown, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight,
   Clock3, Code2, Cpu, FileCode2, FileText, Folder, FolderOpen, Gauge, LoaderCircle,
-  Bell, BellRing, ListChecks, LockKeyhole, Menu, MessageSquare, Server, Trash2,
-  MoreHorizontal, Pause, Play, Plus, RefreshCw, Send, Settings2, ShieldCheck, Sparkles,
-  Square, Terminal, Wrench, X, Zap
+  Bell, BellRing, ListChecks, LockKeyhole, MessageSquare, Server, Trash2,
+  Pause, Play, Plus, RefreshCw, Send, Settings2, ShieldCheck, Sparkles,
+  Square, Terminal, Wrench, X, Zap, Search, Star, ArrowLeft, CheckCheck, Settings, CircleDot, MessageSquarePlus, MoreVertical
 } from 'lucide-react';
 
 type Mode = 'chat' | 'agent' | 'persistent';
-type View = 'workspace' | 'files' | 'activity' | 'environments';
+type View = 'workspace' | 'files' | 'activity' | 'environments' | 'settings';
+type ChatFilter = 'all' | 'running' | 'persistent' | 'favourites';
 type RunStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'awaiting_approval';
 type Model = { id: string; owned_by?: string | null };
 type Message = { id: string; role: string; content: string; metadata?: Record<string, unknown> | null; created_at: string };
@@ -55,6 +56,17 @@ const jsonFetch = async <T,>(url: string, init: RequestInit = {}): Promise<T> =>
 };
 
 const fmtTime = (value?: string) => value ? new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+const fmtChatTime = (value?: string) => {
+  if (!value) return '';
+  const date = new Date(value); const now = new Date();
+  const sameDay = date.toDateString() === now.toDateString();
+  const yesterday = new Date(now); yesterday.setDate(now.getDate() - 1);
+  if (sameDay) return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (date.toDateString() === yesterday.toDateString()) return 'Yesterday';
+  return date.toLocaleDateString([], { day: '2-digit', month: '2-digit', year: 'numeric' });
+};
+const previewText = (value?: string | null) => (value || '').replace(/[#>*_`~\[\]()]/g, '').replace(/\s+/g, ' ').trim().slice(0, 90);
+const avatarHue = (value: string) => [...value].reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % 360;
 const relativeSize = (bytes = 0) => bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
 function LoginScreen({ onLogin }: { onLogin: (password: string) => Promise<void> }) {
@@ -147,7 +159,15 @@ function App() {
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null);
   const [showModels, setShowModels] = useState(false);
   const [showMobileInspector, setShowMobileInspector] = useState(false);
+  const [chatFilter, setChatFilter] = useState<ChatFilter>('all');
+  const [chatSearch, setChatSearch] = useState('');
+  const [mobilePane, setMobilePane] = useState<'list' | 'chat'>('list');
+  const [favourites, setFavourites] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem('agentforge:favourites') || '[]'); } catch { return []; } });
+  const [deleteModal, setDeleteModal] = useState<{ title: string; body: string; confirmLabel: string; action: () => Promise<void> } | null>(null);
+  const [lastSeen, setLastSeen] = useState<Record<string, string>>(() => { try { return JSON.parse(localStorage.getItem('agentforge:lastSeen') || '{}'); } catch { return {}; } });
   const streamRef = useRef<WebSocket | null>(null);
+  const conversationIdRef = useRef<string | null>(null);
+  conversationIdRef.current = conversationId;
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const loadedRunRef = useRef<string | null>(null);
@@ -155,7 +175,7 @@ function App() {
   const streamingStateRef = useRef<StreamingState>(createStreamingState());
   const resetStreaming = () => { streamingStateRef.current = createStreamingState(); setStreamingText(''); };
 
-  const availableModels = useMemo(() => models.length ? models : [
+  const availableModels = useMemo(() => models.length ? models.filter(model => !/(^|[/_-])(bge|embed|embedding|rerank)([/_-]|$)|embedding|reranker/i.test(model.id)) : [
     { id: 'glm-5.3-flash' }, { id: 'deepseek-v4-flash' }
   ], [models]);
 
@@ -196,7 +216,7 @@ function App() {
 
   const loadContextUsage = useCallback(async (id: string | null) => {
     if (!id) { setContextUsage(null); return; }
-    try { setContextUsage(await jsonFetch<ContextUsage>(`/api/conversations/${id}/context`)); }
+    try { const usage = await jsonFetch<ContextUsage>(`/api/conversations/${id}/context`); if (conversationIdRef.current === id) setContextUsage(usage); }
     catch { setContextUsage(null); }
   }, []);
 
@@ -211,8 +231,10 @@ function App() {
     finally { setEnvironmentsLoading(false); }
   }, []);
 
-  const deleteEnvironment = async (environment: Environment) => {
-    if (!window.confirm('Permanently delete sandbox ' + environment.name + ' and everything in it? This cannot be undone.')) return;
+  const deleteEnvironment = (environment: Environment) => {
+    setDeleteModal({ title: 'Delete sandbox?', body: 'Permanently delete sandbox ' + environment.name + ' and everything in it? This cannot be undone.', confirmLabel: 'Delete sandbox', action: () => performDeleteEnvironment(environment) });
+  };
+  const performDeleteEnvironment = async (environment: Environment) => {
     setDeletingEnvironment(environment.id);
     try {
       await jsonFetch('/api/environments/' + encodeURIComponent(environment.id), { method: 'DELETE' });
@@ -227,8 +249,10 @@ function App() {
     finally { setDeletingEnvironment(null); }
   };
 
-  const deleteChat = async (conversation: Conversation) => {
-    if (!window.confirm('Delete chat "' + conversation.title + '" and its sandbox? This cannot be undone.')) return;
+  const deleteChat = (conversation: Conversation) => {
+    setDeleteModal({ title: 'Delete chat?', body: 'Delete chat "' + conversation.title + '" and its sandbox? This cannot be undone.', confirmLabel: 'Delete chat', action: () => performDeleteChat(conversation) });
+  };
+  const performDeleteChat = async (conversation: Conversation) => {
     setDeletingChat(conversation.id);
     try {
       await jsonFetch('/api/conversations/' + encodeURIComponent(conversation.id), { method: 'DELETE' });
@@ -242,9 +266,11 @@ function App() {
     finally { setDeletingChat(null); }
   };
 
-  const deleteAllChats = async () => {
+  const deleteAllChats = () => {
     if (!conversations.length) return;
-    if (!window.confirm('Delete all ' + conversations.length + ' chats and their sandboxes? Active runs are skipped. This cannot be undone.')) return;
+    setDeleteModal({ title: 'Delete all chats?', body: 'Delete all ' + conversations.length + ' chats and their sandboxes? Active runs are skipped. This cannot be undone.', confirmLabel: 'Delete chats', action: performDeleteAllChats });
+  };
+  const performDeleteAllChats = async () => {
     setDeletingChat('all');
     try {
       const result = await jsonFetch<{ deleted: number; skipped: number }>('/api/conversations', { method: 'DELETE' });
@@ -299,6 +325,14 @@ function App() {
 
   useEffect(() => {
     if (!authenticated) return;
+    const timer = window.setInterval(() => { loadEnvironments().catch(() => undefined); }, 20000);
+    const onFocus = () => { loadEnvironments().catch(() => undefined); };
+    window.addEventListener('focus', onFocus);
+    return () => { window.clearInterval(timer); window.removeEventListener('focus', onFocus); };
+  }, [authenticated, loadEnvironments]);
+
+  useEffect(() => {
+    if (!authenticated) return;
     if (status?.apiKeyReady) loadModels();
     loadRuns(); loadConversations(); loadTree(); loadEnvironments();
   }, [authenticated, status?.apiKeyReady, loadModels, loadRuns, loadConversations, loadTree, loadEnvironments]);
@@ -308,7 +342,7 @@ function App() {
     localStorage.setItem('agentforge:conversation', conversationId);
     loadMessages(conversationId).catch(() => setMessages([]));
     loadContextUsage(conversationId);
-    const loadResources = () => jsonFetch<SandboxResources>(`/api/conversations/${conversationId}/resources`).then(setResources).catch(() => setResources(null));
+    const loadResources = () => jsonFetch<SandboxResources>(`/api/conversations/${conversationId}/resources`).then(value => { if (conversationIdRef.current === conversationId) setResources(value); }).catch(() => { if (conversationIdRef.current === conversationId) setResources(null); });
     loadResources();
     const timer = window.setInterval(() => { loadContextUsage(conversationId); loadResources(); }, 15000);
     return () => window.clearInterval(timer);
@@ -397,9 +431,32 @@ function App() {
     return () => { cancelled = true; if (reconnectTimer) window.clearTimeout(reconnectTimer); socket?.close(); };
   }, [currentRun?.id, authenticated, loadMessages, loadRuns, loadConversations, loadTree]);
   useEffect(() => {
+    if (!authenticated || !currentRun || !['queued', 'running', 'paused', 'awaiting_approval'].includes(currentRun.status)) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const freshRuns = await loadRuns();
+        const fresh = freshRuns.find(run => run.id === currentRun.id);
+        if (fresh) setCurrentRun(old => old && old.id === fresh.id ? { ...old, ...fresh } : old);
+        loadContextUsage(currentRun.conversation_id);
+      } catch { /* live socket still drives updates */ }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [authenticated, currentRun?.id, currentRun?.status, loadRuns, loadContextUsage]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages, streamingText, events.length]);
 
+  const markSeen = (id: string) => setLastSeen(old => {
+    const next = { ...old, [id]: new Date().toISOString() };
+    localStorage.setItem('agentforge:lastSeen', JSON.stringify(next));
+    return next;
+  });
+  const toggleFavourite = (id: string) => setFavourites(old => {
+    const next = old.includes(id) ? old.filter(item => item !== id) : [...old, id];
+    localStorage.setItem('agentforge:favourites', JSON.stringify(next));
+    return next;
+  });
   const login = async (password: string) => {
     await jsonFetch('/api/auth/login', { method: 'POST', body: JSON.stringify({ password }) });
     loadedRunRef.current = null;
@@ -492,15 +549,18 @@ function App() {
 
   const openConversation = (conversation: Conversation) => {
     freshRunRef.current = null;
-    setConversationId(conversation.id); setMode(conversation.mode); setView('workspace'); setMobileNav(false);
+    setContextUsage(null); setResources(null); setConversationId(conversation.id); setMode(conversation.mode); setView('workspace'); setMobileNav(false); setMobilePane('chat'); markSeen(conversation.id);
     const lastRun = runs.find(run => run.conversation_id === conversation.id) || null;
     if (lastRun?.id !== currentRun?.id) { resetStreaming(); setEvents([]); setCurrentRun(lastRun); }
     if (lastRun) localStorage.setItem('agentforge:lastRun', lastRun.id);
   };
 
   const newConversation = async () => {
+    setPlanMode(false); setReasoningLevel('none'); localStorage.setItem('agentforge:reasoning', 'none');
+    // Already on an empty chat: reuse it, don't create duplicates.
+    if (conversationId && messages.length === 0 && !currentRun) { setView('workspace'); setMobilePane('chat'); return; }
     streamRef.current?.close(); streamRef.current = null; loadedRunRef.current = null; freshRunRef.current = null;
-    setCurrentRun(null); setMessages([]); setEvents([]); resetStreaming(); setPrompt(''); setError(''); setView('workspace'); setMobileNav(false);
+    setCurrentRun(null); setMessages([]); setEvents([]); resetStreaming(); setPrompt(''); setError(''); setView('workspace'); setMobileNav(false); setMobilePane('chat'); setContextUsage(null); setResources(null);
     localStorage.removeItem('agentforge:conversation'); localStorage.removeItem('agentforge:lastRun');
     try {
       const result = await jsonFetch<{ conversation: Conversation }>('/api/conversations', {
@@ -601,44 +661,107 @@ function App() {
 
 
 
+  const latestRunByConversation = new Map<string, Run>();
+  for (const run of runs) if (!latestRunByConversation.has(run.conversation_id)) latestRunByConversation.set(run.conversation_id, run);
+  const isConversationRunning = (id: string) => ['queued', 'running', 'paused', 'awaiting_approval'].includes(latestRunByConversation.get(id)?.status || '');
+  const visibleConversations = conversations.filter(conversation => {
+    if (chatFilter === 'running' && !isConversationRunning(conversation.id)) return false;
+    if (chatFilter === 'persistent' && conversation.mode !== 'persistent') return false;
+    if (chatFilter === 'favourites' && !favourites.includes(conversation.id)) return false;
+    const query = chatSearch.trim().toLowerCase();
+    return !query || conversation.title.toLowerCase().includes(query) || (conversation.last_message || '').toLowerCase().includes(query);
+  });
+  const runningCount = conversations.filter(conversation => isConversationRunning(conversation.id)).length;
+  const activeConversation = conversations.find(conversation => conversation.id === conversationId) || null;
+  const goTab = (next: View) => {
+    setView(next); setMobileNav(false);
+    if (next === 'workspace') setMobilePane('list');
+    if (next === 'environments') loadEnvironments();
+    if (next === 'activity') loadRuns().catch(() => undefined);
+    if (next === 'files') loadTree();
+  };
+
   return (
-    <div className="app-shell">
-      <aside className={`sidebar ${mobileNav ? 'mobile-open' : ''}`}>
-        <div className="sidebar-top">
-          <div className="brand-row"><div className="brand-mark"><Sparkles size={19} /></div><div><strong>AgentForge</strong><small>AI workspace</small></div><button className="icon-button mobile-close" onClick={() => setMobileNav(false)}><X size={17} /></button></div>
-          <button className="new-workspace" onClick={newConversation}><Plus size={16} /> New workspace</button>
-          <div className="nav-caption">WORKSPACE</div>
-          <button className={`nav-item ${view === 'workspace' && mode === 'chat' ? 'active' : ''}`} onClick={() => switchMode('chat')}><MessageSquare size={17} /> Chat mode</button>
-          <button className={`nav-item ${view === 'workspace' && mode === 'agent' ? 'active' : ''}`} onClick={() => switchMode('agent')}><Bot size={17} /> Agent mode <span className="nav-pill">Tools</span></button>
-          <button className={`nav-item ${view === 'workspace' && mode === 'persistent' ? 'active' : ''}`} onClick={() => switchMode('persistent')}><Clock3 size={17} /> Persistent mode</button>
-          <div className="nav-caption secondary-caption">ENVIRONMENT</div>
-          <button className={`nav-item ${view === 'files' ? 'active' : ''}`} onClick={() => { setView('files'); setMobileNav(false); loadTree(); }}><Folder size={17} /> Files</button>
-          <button className={`nav-item ${view === 'activity' ? 'active' : ''}`} onClick={() => { setView('activity'); setMobileNav(false); }}><Activity size={17} /> Activity</button>
-          <button className={`nav-item ${view === 'environments' ? 'active' : ''}`} onClick={() => { setView('environments'); setMobileNav(false); loadEnvironments(); }}><Server size={17} /> Environments <span className="nav-pill">{sandboxLimit ? sandboxLimit.count + '/' + sandboxLimit.max : environments.length}</span></button>
-          <div className="nav-caption recent-caption recent-caption-row"><span>RECENT WORKSPACES</span>{conversations.length > 0 && <button className="delete-chats-button" onClick={deleteAllChats} disabled={deletingChat === 'all'} title="Delete all chats"><Trash2 size={12} /> {deletingChat === 'all' ? 'Deleting…' : 'Delete chats'}</button>}</div>
-          <div className="recent-list">{conversations.map(conversation => <div key={conversation.id} className={`recent-item ${conversationId === conversation.id ? 'active' : ''}`}><button className="recent-open" onClick={() => openConversation(conversation)}><span className={`recent-mode ${conversation.mode}`}>{conversation.mode === 'chat' ? <MessageSquare size={13} /> : conversation.mode === 'agent' ? <Bot size={13} /> : <Clock3 size={13} />}</span><span className="recent-title">{conversation.title}</span></button><button className="recent-delete" onClick={() => deleteChat(conversation)} disabled={deletingChat === conversation.id} title="Delete chat" aria-label={'Delete chat ' + conversation.title}><Trash2 size={12} /></button></div>)}{!conversations.length && <div className="recent-empty">Your conversations will show here.</div>}</div>
+    <div className={`app-shell wa-shell ${mobilePane === 'chat' && view === 'workspace' ? 'wa-chat-open' : 'wa-list-open'} view-${view}`}>
+      <aside className={`sidebar wa-list ${mobileNav ? 'mobile-open' : ''}`}>
+        <div className="wa-list-head">
+          <div className="wa-title-row">
+            <h1>AgentForge</h1>
+            <div className="wa-title-actions">
+              <button className="wa-icon" onClick={toggleNotifications} title={notificationsOn ? 'Notifications on' : 'Enable notifications'}>{notificationsOn ? <BellRing size={21} /> : <Bell size={21} />}</button>
+              <button className="wa-icon" onClick={() => goTab('settings')} title="Settings"><MoreVertical size={21} /></button>
+            </div>
+          </div>
+          <label className="wa-search"><Search size={19} /><input value={chatSearch} onChange={e => setChatSearch(e.target.value)} placeholder="Search chats" /></label>
+          <div className="wa-chips">
+            {([['all', 'All'], ['running', 'Running'], ['persistent', 'Persistent'], ['favourites', 'Favourites']] as Array<[ChatFilter, string]>).map(([key, label]) => (
+              <button key={key} className={`wa-chip ${chatFilter === key ? 'active' : ''}`} onClick={() => setChatFilter(key)}>{label}{key === 'running' && runningCount > 0 ? ` ${runningCount}` : ''}</button>
+            ))}
+            <button className="wa-chip wa-chip-plus" onClick={newConversation} title="New chat"><Plus size={16} /></button>
+          </div>
         </div>
-        <div className="sidebar-bottom">
-          {contextUsage && <div className="context-usage" title={'Estimated context tokens. Compaction runs above ' + contextUsage.thresholdTokens.toLocaleString() + ' tokens.'}>
+        <div className="wa-chat-list">
+          {visibleConversations.map(conversation => {
+            const running = isConversationRunning(conversation.id);
+            const unread = conversation.id !== conversationId && (!lastSeen[conversation.id] || new Date(conversation.updated_at) > new Date(lastSeen[conversation.id]));
+            const favourite = favourites.includes(conversation.id);
+            return (
+              <div key={conversation.id} className={`wa-chat-row ${conversationId === conversation.id ? 'active' : ''}`}>
+                <button className="wa-chat-open" onClick={() => openConversation(conversation)}>
+                  <span className="wa-avatar" style={{ background: `hsl(${avatarHue(conversation.id)} 45% 32%)` }}>
+                    {conversation.mode === 'chat' ? <MessageSquare size={22} /> : conversation.mode === 'agent' ? <Bot size={22} /> : <Clock3 size={22} />}
+                    {running && <i className="wa-avatar-dot" />}
+                  </span>
+                  <span className="wa-chat-main">
+                    <span className="wa-chat-top"><strong>{conversation.title || 'New chat'}</strong><time className={unread || running ? 'wa-time-green' : ''}>{fmtChatTime(conversation.updated_at)}</time></span>
+                    <span className="wa-chat-bottom">
+                      <span className={`wa-preview ${running ? 'wa-typing' : ''}`}>{running ? 'is working…' : previewText(conversation.last_message) || (conversation.mode === 'persistent' ? 'Persistent agent' : conversation.mode === 'agent' ? 'Agent workspace' : 'Chat')}</span>
+                      {unread && !running && <span className="wa-unread">1</span>}
+                    </span>
+                  </span>
+                </button>
+                <span className="wa-row-actions">
+                  <button className={`wa-row-btn ${favourite ? 'fav' : ''}`} onClick={() => toggleFavourite(conversation.id)} title={favourite ? 'Remove favourite' : 'Favourite'} aria-label="Toggle favourite"><Star size={14} fill={favourite ? 'currentColor' : 'none'} /></button>
+                  <button className="wa-row-btn danger" onClick={() => deleteChat(conversation)} disabled={deletingChat === conversation.id} title="Delete chat" aria-label={'Delete chat ' + conversation.title}><Trash2 size={14} /></button>
+                </span>
+              </div>
+            );
+          })}
+          {!visibleConversations.length && <div className="wa-list-empty">{conversations.length ? 'No chats match.' : 'No chats yet. Tap + to start one.'}</div>}
+        </div>
+        <div className="wa-list-foot">
+          {contextUsage && <div className="context-usage wa-context" title={'Estimated context tokens. Compaction runs above ' + contextUsage.thresholdTokens.toLocaleString() + ' tokens.'}>
             <div className="context-usage-row"><span>Context</span><strong>{Math.round(contextUsage.estimatedTokens / 1000)}k / {Math.round(contextUsage.thresholdTokens / 1000)}k</strong></div>
             <div className="context-bar"><i style={{ width: Math.max(1, Math.min(100, contextUsage.percent)) + '%' }} /></div>
             <small>{contextUsage.percent}% of compaction limit{contextUsage.compacted ? ' · compacted' : ''}{contextUsage.cachedShare != null ? ' · ' + Math.round(contextUsage.cachedShare) + '% cached' : ''}</small>
           </div>}
-          <div className="workspace-health"><span className={`health-dot ${runnerState}`} /><div><strong>Daytona {runnerState === 'checking' ? 'checking' : runnerState}</strong><small>Persistent sandbox</small></div><MoreHorizontal size={16} /></div>
-          <div className="provider-mini"><span className={`health-dot ${status?.apiKeyReady ? 'online' : 'offline'}`} /><div><strong>FreeInference</strong><small>{status?.apiKeyReady ? 'API key configured' : 'API key missing'}</small></div><a href="https://doc.freeinference.org/quickstart" target="_blank" rel="noreferrer" aria-label="FreeInference quickstart"><ArrowUpRight size={15} /></a></div>
-          <button className="profile-row" onClick={logout}><div className="avatar">AF</div><div><strong>Workspace admin</strong><small>Local instance</small></div><MoreHorizontal size={17} /></button>
+          <div className="wa-health-row">
+            <span className={`health-dot ${runnerState}`} /><span>Daytona {runnerState}</span>
+            <span className={`health-dot ${status?.apiKeyReady ? 'online' : 'offline'}`} /><span>FreeInference {status?.apiKeyReady ? 'connected' : 'key missing'}</span>
+            {conversations.length > 0 && <button className="delete-chats-button" onClick={deleteAllChats} disabled={deletingChat === 'all'}><Trash2 size={12} /> {deletingChat === 'all' ? 'Deleting…' : 'Delete chats'}</button>}
+          </div>
         </div>
+        <button className="wa-fab" onClick={newConversation} title="New chat" aria-label="New chat"><MessageSquarePlus size={26} /></button>
       </aside>
 
       {mobileNav && <button className="mobile-scrim" onClick={() => setMobileNav(false)} aria-label="Close navigation" />}
 
       <main className="main-area">
-        <header className="topbar">
-          <div className="topbar-left"><button className="icon-button mobile-menu" onClick={() => setMobileNav(true)}><Menu size={19} /></button><div className="breadcrumb"><span>Workspace</span><ChevronRight size={14} /><strong>{view === 'files' ? 'Files' : view === 'activity' ? 'Activity' : view === 'environments' ? 'Environments' : mode === 'chat' ? 'Chat' : mode === 'agent' ? 'Agent' : 'Persistent'}</strong></div></div>
-          <div className="topbar-right">
-            <div className={`connection-chip ${status?.apiKeyReady ? '' : 'warning'}`}><span className="health-dot" />{status?.apiKeyReady ? 'Provider connected' : 'API key needed'}</div>
-            {installPrompt && <button className="install-button" onClick={installApp}><ArrowDown size={14} /> Install app</button>}
-            <button className="icon-button" onClick={toggleNotifications} title={notificationsOn ? 'Notifications on (persistent finish/fail)' : 'Enable notifications for persistent finish/fail'}>{notificationsOn ? <BellRing size={16} /> : <Bell size={16} />}</button><button className="icon-button mobile-inspector-toggle" onClick={() => setShowMobileInspector(open => !open)} title="Toggle live activity"><Activity size={16} /></button><button className="icon-button" onClick={() => { refreshStatus(); if (status?.apiKeyReady) loadModels(); loadTree(); }} title="Refresh workspace"><RefreshCw size={16} /></button>
+        <header className="topbar wa-header">
+          {view === 'workspace' ? <>
+            <button className="wa-icon wa-back" onClick={() => setMobilePane('list')} aria-label="Back to chats"><ArrowLeft size={22} /></button>
+            <span className="wa-avatar wa-avatar-sm" style={{ background: `hsl(${avatarHue(conversationId || mode)} 45% 32%)` }}>{mode === 'chat' ? <MessageSquare size={19} /> : mode === 'agent' ? <Bot size={19} /> : <Clock3 size={19} />}</span>
+            <div className="wa-header-main">
+              <strong>{activeConversation?.title || (mode === 'chat' ? 'New chat' : mode === 'agent' ? 'New agent' : 'New persistent')}</strong>
+              <small>{runLive ? 'is working…' : currentModel}{contextUsage ? ` · context ${Math.round(contextUsage.estimatedTokens / 1000)}k/${Math.round(contextUsage.thresholdTokens / 1000)}k (${contextUsage.percent}%)${contextUsage.cachedShare != null ? ' · ' + Math.round(contextUsage.cachedShare) + '% cached' : ''}` : ''}</small>
+            </div>
+          </> : <div className="wa-header-main"><strong>{view === 'files' ? 'Files' : view === 'activity' ? 'Updates' : view === 'environments' ? 'Environments' : 'Settings'}</strong><small>AgentForge</small></div>}
+          <div className="topbar-right wa-header-actions">
+            <span className={`health-dot ${status?.apiKeyReady ? 'online' : 'offline'}`} title={status?.apiKeyReady ? 'Provider connected' : 'API key needed'} />
+            {installPrompt && <button className="install-button" onClick={installApp}><ArrowDown size={14} /> Install</button>}
+            <button className="wa-icon" onClick={() => goTab('files')} title="Files"><Folder size={20} /></button>
+            <button className="wa-icon" onClick={() => setShowMobileInspector(open => !open)} title="Live activity / inspector"><Activity size={20} /></button>
+            <button className="wa-icon" onClick={() => { refreshStatus(); if (status?.apiKeyReady) loadModels(); loadTree(); loadConversations(); if (conversationId) loadContextUsage(conversationId); }} title="Refresh"><RefreshCw size={19} /></button>
           </div>
         </header>
 
@@ -646,7 +769,28 @@ function App() {
         {error && <div className="error-banner"><span>{error}</span><button onClick={() => setError('')}><X size={15} /></button></div>}
         {sandboxLimit?.atLimit && !sandboxLimitDismissed && view !== 'environments' && <div className="error-banner sandbox-limit-banner"><span>Sandbox limit reached: {sandboxLimit.count}/{sandboxLimit.max} sandboxes exist (stopped/paused/archived count too). Delete one to create another.</span><button className="secondary-button" onClick={() => { setView('environments'); loadEnvironments(); }}>Delete a sandbox</button><button onClick={() => setSandboxLimitDismissed(true)} aria-label="Dismiss sandbox limit warning"><X size={15} /></button></div>}
 
-        {view === 'files' ? (
+        {view === 'settings' ? (
+          <section className="activity-page wa-settings">
+            <div className="page-title-row"><div><div className="eyebrow">AGENTFORGE</div><h1>Settings</h1><p>Models, notifications, context and workspace.</p></div></div>
+            <div className="wa-settings-list">
+              <div className="wa-setting"><div><strong>Notifications</strong><small>Persistent finish / fail + sandbox limit</small></div><button className="secondary-button" onClick={toggleNotifications}>{notificationsOn ? <BellRing size={15} /> : <Bell size={15} />} {notificationsOn ? 'On' : 'Off'}</button></div>
+              <div className="wa-setting"><div><strong>Daytona</strong><small>{runnerState} · {sandboxLimit ? sandboxLimit.count + '/' + sandboxLimit.max + ' sandboxes' : 'sandboxes'}</small></div><button className="secondary-button" onClick={() => goTab('environments')}><Server size={15} /> Environments</button></div>
+              <div className="wa-setting"><div><strong>FreeInference</strong><small>{status?.apiKeyReady ? 'API key configured' : 'API key missing'}</small></div><a className="secondary-button" href="https://doc.freeinference.org/quickstart" target="_blank" rel="noreferrer">Docs <ArrowUpRight size={14} /></a></div>
+              <div className="wa-setting"><div><strong>Files</strong><small>Current chat workspace</small></div><button className="secondary-button" onClick={() => goTab('files')}><Folder size={15} /> Open files</button></div>
+              {contextUsage && <div className="wa-setting"><div><strong>Context — this chat</strong><small>{contextUsage.estimatedTokens.toLocaleString()} / {contextUsage.thresholdTokens.toLocaleString()} tokens ({contextUsage.percent}%){contextUsage.compacted ? ' · compacted' : ''}{contextUsage.cachedShare != null ? ' · ' + Math.round(contextUsage.cachedShare) + '% cached' : ''}</small></div></div>}
+              {installPrompt && <div className="wa-setting"><div><strong>Install app</strong><small>Add AgentForge to home screen</small></div><button className="secondary-button" onClick={installApp}><ArrowDown size={15} /> Install</button></div>}
+              {conversations.length > 0 && <div className="wa-setting"><div><strong>Delete all chats</strong><small>{conversations.length} chats + sandboxes. Active runs skipped.</small></div><button className="danger-button" onClick={deleteAllChats} disabled={deletingChat === 'all'}><Trash2 size={14} /> Delete chats</button></div>}
+              <div className="wa-setting"><div><strong>Sign out</strong><small>Workspace admin</small></div><button className="secondary-button" onClick={logout}>Sign out</button></div>
+            </div>
+            <div className="model-settings wa-settings-models">
+              <div className="model-settings-title"><div><strong>Model configuration</strong><small>Validated against your FreeInference API key.</small></div></div>
+              <ModelSelect label="Chat model" value={chatModel} onChange={setChatModel} models={availableModels} />
+              <ModelSelect label="Agent model" value={agentModel} onChange={setAgentModel} models={availableModels} />
+              <ModelSelect label="Executor model" value={executorModel} onChange={setExecutorModel} models={availableModels} />
+              <ModelSelect label="Supervisor model" value={reviewerModel} onChange={setReviewerModel} models={availableModels} />
+            </div>
+          </section>
+        ) : view === 'files' ? (
           <section className="files-layout">
             <div className="files-sidebar">
               <div className="panel-heading"><div><span className="eyebrow">PROJECT</span><h2>Workspace files</h2></div><button className="icon-button" onClick={loadTree}><RefreshCw size={15} /></button></div>
@@ -735,7 +879,7 @@ function App() {
 
               <div className="composer-wrap">
                 {mode === 'persistent' && <div className="persistent-options">
-                  <div className="duration-control"><Clock3 size={15} /><span>Run for</span><select value={durationHours} onChange={e => setDurationHours(Number(e.target.value))} disabled={Boolean(runLive)}>{Array.from({ length: status?.maxPersistentHours ?? 24 }, (_, index) => index + 1).map(hours => <option value={hours} key={hours}>{hours} {hours === 1 ? 'hour' : 'hours'}</option>)}</select></div>
+                  <div className="duration-control"><Clock3 size={15} /><span>Run for</span><select value={durationHours} onChange={e => setDurationHours(Number(e.target.value))} disabled={Boolean(runLive)}>{[0.25, 0.5, 0.75, ...Array.from({ length: status?.maxPersistentHours ?? 24 }, (_, index) => index + 1)].map(hours => <option value={hours} key={hours}>{hours < 1 ? Math.round(hours * 60) + ' minutes' : hours + (hours === 1 ? ' hour' : ' hours')}</option>)}</select></div>
                   <div className="dual-model-hint"><span className="model-dot blue" /> DeepSeek executes <span className="middle-dot">·</span> <span className="model-dot green" /> GLM reviews</div>
                 </div>}
                 {currentRun && currentRun.mode === 'persistent' && runLive && <div className="active-run-strip"><div className="live-indicator"><i /> PERSISTENT RUN ACTIVE</div><span>Cycle {currentRun.iteration || 1}</span><div className="strip-spacer" />{currentRun.status === 'paused' ? <button onClick={() => control('resume')}><Play size={13} /> Resume</button> : <button onClick={() => control('pause')}><Pause size={13} /> Pause</button>}<button className="stop-control" onClick={() => control('stop')}><Square size={12} /> Stop</button></div>}
@@ -752,8 +896,8 @@ function App() {
               <div className="inspector-top"><div><span className="eyebrow">RUN INSPECTOR</span><h2>Live activity</h2></div><div className="inspector-head-actions"><span className={`inspector-status ${runLive ? 'running' : ''}`}>{runLive ? currentRun?.status : 'idle'}</span><button className="icon-button mobile-inspector-close" onClick={() => setShowMobileInspector(false)}><X size={16} /></button></div></div>
               {currentRun ? <>
                 <div className="run-summary"><div className="run-summary-icon"><Zap size={17} /></div><div><strong>{currentRun.mode === 'persistent' ? 'Persistent task' : currentRun.mode === 'chat' ? 'Chat session' : 'Agent run'}</strong><small>{currentRun.executor_model}</small></div></div>
-                {currentRun.mode === 'persistent' && <div className="dual-model-card"><div className="dual-model-row"><span className="model-dot blue" /><div><strong>Executor</strong><small>{currentRun.executor_model}</small></div><span className="model-role">DOER</span></div><div className="dual-model-row"><span className="model-dot green" /><div><strong>Supervisor</strong><small>{currentRun.reviewer_model || reviewerModel}</small></div><span className="model-role">REVIEWER</span></div><div className="cycle-progress"><div><span>Review cycles</span><strong>{currentRun.iteration}</strong></div><small>Target: {currentRun.duration_hours || durationHours}h · Max 24h</small></div></div>}
-                <div className="inspector-section">
+                {currentRun.mode === 'persistent' && <div className="dual-model-card"><div className="dual-model-row"><span className="model-dot blue" /><div><strong>Executor</strong><small>{currentRun.executor_model}</small></div><span className="model-role">DOER</span></div><div className="dual-model-row"><span className="model-dot green" /><div><strong>Supervisor</strong><small>{currentRun.reviewer_model || reviewerModel}</small></div><span className="model-role">REVIEWER</span></div><div className="cycle-progress"><div><span>Review cycles</span><strong>{currentRun.iteration}</strong></div><small>Target: {(currentRun.duration_hours || durationHours) < 1 ? Math.round((currentRun.duration_hours || durationHours) * 60) + ' min' : (currentRun.duration_hours || durationHours) + 'h'} · stops early when complete</small></div></div>}
+                {currentRun.mode === 'persistent' && <div className="inspector-section">
                   <div className="section-title"><span>SUPERVISOR REVIEW</span><span className="model-mini green">GLM</span></div>
                   {latestReview ? (
                     <div className="review-card">
@@ -767,10 +911,11 @@ function App() {
                   ) : (
                     <div className="inspector-empty"><Sparkles size={16} /><span>The reviewer will inspect progress after each execution cycle.</span></div>
                   )}
-                </div>
+                </div>}
                 {currentRun.status === 'awaiting_approval' && <div className="inspector-section"><div className="section-title"><span>PLAN — APPROVE TO EXECUTE</span></div><div className="plan-card"><div className="message-text"><ReactMarkdown remarkPlugins={[remarkGfm]}>{planText}</ReactMarkdown></div><div className="plan-actions"><button className="primary-button" onClick={() => control('approve_plan')}><Check size={14} /> Approve plan</button><button className="danger-button" onClick={() => control('reject_plan')}><X size={14} /> Reject</button></div></div></div>}
                 {todos.length > 0 && <div className="inspector-section"><div className="section-title"><span>TODO / PROGRESS</span><span>{todos.filter(todo => todo.status === 'done').length}/{todos.length}</span></div><div className="todo-list">{todos.map((todo, i) => <div key={i} className={`todo-item ${todo.status}`}><span className="todo-check">{todo.status === 'done' ? <Check size={12} /> : todo.status === 'in_progress' ? <LoaderCircle className="spin" size={12} /> : <span className="todo-dot" />}</span><span>{todo.title}</span></div>)}</div></div>}
                 {subagents.length > 0 && <div className="inspector-section"><div className="section-title"><span>SUBAGENTS</span><span>{subagents.filter(agent => agent.status === 'running').length} running</span></div><div className="subagent-panel">{subagents.map(agent => <div key={agent.id} className={`subagent-card ${agent.status}`}><div className="subagent-head"><Bot size={13} /><strong>{agent.model || 'subagent'}</strong><span className={`status-pill ${agent.status === 'done' ? 'completed' : agent.status === 'failed' ? 'failed' : 'running'}`}><i />{agent.status}</span></div><p>{agent.task}</p><small>{agent.tools} tool calls{agent.result ? ' · ' + agent.result.slice(0, 160) : ''}</small></div>)}</div></div>}
+                {contextUsage && <div className="inspector-section"><div className="section-title"><span>CONTEXT — THIS CHAT</span></div><div className="context-bar"><i style={{ width: Math.max(1, Math.min(100, contextUsage.percent)) + '%' }} /></div><div className="detail-list"><div><span>Estimated tokens</span><strong>{contextUsage.estimatedTokens.toLocaleString()} / {contextUsage.thresholdTokens.toLocaleString()}</strong></div><div><span>Compaction limit</span><strong>{contextUsage.percent}%{contextUsage.compacted ? ' · compacted' : ''}</strong></div>{contextUsage.cachedShare != null && <div><span>Cached input</span><strong>{Math.round(contextUsage.cachedShare)}%</strong></div>}</div></div>}
                 {contextUsage?.usage && contextUsage.usage.calls > 0 && <div className="inspector-section"><div className="section-title"><span>TOKENS / COST / CACHE</span></div><div className="detail-list"><div><span>Model calls</span><strong>{contextUsage.usage.calls}</strong></div><div><span>Input tokens</span><strong>{contextUsage.usage.promptTokens.toLocaleString()}</strong></div><div><span>Output tokens</span><strong>{contextUsage.usage.completionTokens.toLocaleString()}</strong></div><div><span>Cached input</span><strong>{contextUsage.usage.cachedShare ?? 0}%</strong></div><div><span>Cost</span><strong>${contextUsage.usage.costUsd.toFixed(4)}</strong></div>{Object.entries(contextUsage.usage.byModel).map(([model, bucket]) => <div key={model}><span className="mono">{model}</span><strong>{bucket.calls} calls · ${bucket.costUsd.toFixed(4)}</strong></div>)}</div></div>}
                 {resources && <div className="inspector-section"><div className="section-title"><span>SANDBOX RESOURCES</span><span>{resources.state}</span></div>{resources.resources ? <div className="resource-list">{([['CPU load', resources.resources.cpuLoadPercent, ''], ['RAM', resources.resources.ramPercent, Math.round(resources.resources.ramUsedMb / 102.4) / 10 + ' / ' + Math.round(resources.resources.ramTotalMb / 102.4) / 10 + ' GB'], ['Disk', resources.resources.diskPercent, Math.round(resources.resources.diskUsedMb / 102.4) / 10 + ' / ' + Math.round(resources.resources.diskTotalMb / 102.4) / 10 + ' GB']] as Array<[string, number, string]>).map(([label, percent, detail]) => <div key={label} className="resource-row"><div className="context-usage-row"><span>{label}</span><strong>{percent}%{detail ? ' · ' + detail : ''}</strong></div><div className="context-bar"><i style={{ width: Math.max(1, Math.min(100, percent)) + '%' }} /></div></div>)}</div> : <div className="inspector-empty"><Server size={16} /><span>Sandbox {resources.state} — auto-pauses when idle, resumes on next run.</span></div>}</div>}
                 <div className="inspector-section"><div className="section-title"><span>RUN DETAILS</span></div><div className="detail-list"><div><span>Run ID</span><code>{currentRun.id.slice(0, 8)}</code></div><div><span>Started</span><strong>{fmtTime(currentRun.started_at || currentRun.created_at)}</strong></div><div><span>Deadline</span><strong>{currentRun.expires_at ? new Date(currentRun.expires_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '—'}</strong></div><div><span>Mode</span><strong className="capitalize">{currentRun.mode}</strong></div></div></div>
@@ -780,6 +925,21 @@ function App() {
           </div>
         )}
       </main>
+      {deleteModal && <div className="wa-modal-scrim" onClick={() => setDeleteModal(null)}>
+        <div className="wa-modal" role="dialog" aria-modal="true" onClick={e => e.stopPropagation()}>
+          <h2>{deleteModal.title}</h2><p>{deleteModal.body}</p>
+          <div className="wa-modal-actions">
+            <button className="secondary-button" onClick={() => setDeleteModal(null)}>Cancel</button>
+            <button className="danger-button wa-modal-confirm" onClick={async () => { const action = deleteModal.action; setDeleteModal(null); await action(); }}>{deleteModal.confirmLabel}</button>
+          </div>
+        </div>
+      </div>}
+      <nav className="wa-bottom-nav">
+        <button className={view === 'workspace' ? 'active' : ''} onClick={() => goTab('workspace')}><span className="wa-nav-icon"><MessageSquare size={21} />{runningCount > 0 && <i className="wa-nav-badge">{runningCount}</i>}</span>Chats</button>
+        <button className={view === 'environments' ? 'active' : ''} onClick={() => goTab('environments')}><span className="wa-nav-icon"><Server size={21} />{sandboxLimit && <i className="wa-nav-badge">{sandboxLimit.count}</i>}</span>Environments</button>
+        <button className={view === 'activity' ? 'active' : ''} onClick={() => goTab('activity')}><span className="wa-nav-icon"><CircleDot size={21} /></span>Updates</button>
+        <button className={view === 'settings' ? 'active' : ''} onClick={() => goTab('settings')}><span className="wa-nav-icon"><Settings size={21} /></span>Settings</button>
+      </nav>
     </div>
   );
 }
@@ -805,7 +965,7 @@ function MessageBubble({ message }: { message: Message }) {
   const isUser = message.role === 'user';
   return <div className={`message ${isUser ? 'user-message' : 'assistant-message'}`}>
     <div className={`message-avatar ${isUser ? 'user-avatar' : ''}`}>{isUser ? 'You' : <Sparkles size={15} />}</div>
-    <div className="message-content"><div className="message-meta"><strong>{isUser ? 'You' : 'AgentForge'}</strong><span>{fmtTime(message.created_at)}</span></div><div className="message-text"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div></div>
+    <div className="message-content"><div className="message-text"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div><div className="wa-msg-time">{fmtTime(message.created_at)}{isUser && <CheckCheck size={15} className="wa-ticks" />}</div></div>
   </div>;
 }
 

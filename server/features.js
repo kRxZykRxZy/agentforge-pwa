@@ -49,22 +49,49 @@ export function aggregateUsage(events) {
 
 // Parse `loadavg; free -m; df -Pk /workspace; nproc` style output lines
 // emitted by getSandboxResources with explicit markers.
-export function parseSandboxResources(text) {
+// Embedding/reranker models (e.g. bge-m3) cannot chat; keep them out of
+// every model picker.
+export function isChatModel(id) {
+  return !/(^|[/_-])(bge|embed|embedding|rerank|e5|gte)([/_-]|$)|embedding|reranker/i.test(String(id || ''));
+}
+export function filterChatModels(models) {
+  return (models || []).filter((model) => isChatModel(model?.id));
+}
+
+// Resources are scoped to the SANDBOX limits, not the host: /proc and df
+// inside a container report host totals, so RAM/disk totals come from the
+// sandbox allocation and disk used is the workspace size.
+export function parseSandboxResources(text, limits = {}) {
   const get = (key) => {
     const match = String(text || '').match(new RegExp(`^${key}=(.*)$`, 'm'));
     return match ? match[1].trim() : '';
   };
   const load1 = Number(get('LOAD').split(/\s+/)[0]) || 0;
-  const cores = Math.max(1, Number(get('CORES')) || 1);
+  const hostCores = Math.max(1, Number(get('CORES')) || 1);
+  const cores = limits.cpu ? Math.min(hostCores, limits.cpu) : hostCores;
   const mem = get('MEM').split(/\s+/).map(Number);
+  const cgroupMem = get('CGROUP_MEM').split(/\s+/).map(Number); // used bytes, max bytes
+  const ramLimitMb = limits.memory ? limits.memory * 1024 : 0;
+  let ramUsedMb = mem[0] || 0;
+  let ramTotalMb = mem[1] || 0;
+  if (cgroupMem[1] > 0 && cgroupMem[1] < 1e15) {
+    ramUsedMb = Math.round((cgroupMem[0] || 0) / 1048576);
+    ramTotalMb = Math.round(cgroupMem[1] / 1048576);
+  }
+  if (ramLimitMb && ramTotalMb > ramLimitMb) ramTotalMb = ramLimitMb;
+  if (ramLimitMb) ramUsedMb = Math.min(ramUsedMb, ramTotalMb);
+  const workspaceKb = Number(get('WORKSPACE_KB')) || 0;
   const disk = get('DISK').split(/\s+/).map(Number);
+  const diskLimitMb = limits.disk ? limits.disk * 1024 : 0;
+  const diskUsedMb = workspaceKb ? Math.round(workspaceKb / 1024) : (disk[0] ? Math.round(disk[0] / 1024) : 0);
+  let diskTotalMb = disk[1] ? Math.round(disk[1] / 1024) : 0;
+  if (diskLimitMb && diskTotalMb > diskLimitMb) diskTotalMb = diskLimitMb;
   return {
     cpuLoadPercent: Math.min(100, Math.round((load1 / cores) * 1000) / 10),
     load1, cores,
-    ramUsedMb: mem[0] || 0, ramTotalMb: mem[1] || 0,
-    ramPercent: mem[1] ? Math.round((mem[0] / mem[1]) * 1000) / 10 : 0,
-    diskUsedMb: disk[0] ? Math.round(disk[0] / 1024) : 0,
-    diskTotalMb: disk[1] ? Math.round(disk[1] / 1024) : 0,
-    diskPercent: disk[1] ? Math.round((disk[0] / disk[1]) * 1000) / 10 : 0
+    ramUsedMb, ramTotalMb,
+    ramPercent: ramTotalMb ? Math.round((ramUsedMb / ramTotalMb) * 1000) / 10 : 0,
+    diskUsedMb, diskTotalMb,
+    diskPercent: diskTotalMb ? Math.min(100, Math.round((diskUsedMb / diskTotalMb) * 1000) / 10) : 0
   };
 }

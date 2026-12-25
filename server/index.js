@@ -205,6 +205,13 @@ app.delete('/api/conversations', async (_req, res) => {
 });
 app.post('/api/conversations', (req, res) => {
   const mode = ['chat', 'agent', 'persistent'].includes(req.body?.mode) ? req.body.mode : 'agent';
+  // Reuse an existing empty chat instead of piling up duplicate empty
+  // workspaces every time New chat is tapped.
+  const empty = db.prepare(`SELECT c.* FROM conversations c WHERE c.mode = ?
+    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
+    AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id = c.id)
+    ORDER BY c.updated_at DESC LIMIT 1`).get(mode);
+  if (empty) return res.json({ conversation: empty, reused: true });
   const conversation = createConversation(mode);
   res.status(201).json({ conversation });
 });
@@ -289,8 +296,9 @@ app.post('/api/runs', (req, res) => {
 
   const rawDuration = req.body?.durationHours;
   const parsedDuration = rawDuration === undefined || rawDuration === null || rawDuration === '' ? 3 : Number(rawDuration);
-  const requestedHours = Number.isFinite(parsedDuration) ? Math.floor(parsedDuration) : 3;
-  const durationHours = mode === 'persistent' ? Math.max(1, Math.min(maxHours, 24, requestedHours)) : null;
+  const requestedHours = Number.isFinite(parsedDuration) ? parsedDuration : 3;
+  // Sub-hour runs allowed (15 min minimum), stored as fractional hours.
+  const durationHours = mode === 'persistent' ? Math.round(Math.max(0.25, Math.min(maxHours, 24, requestedHours)) * 100) / 100 : null;
   const defaultModel = mode === 'chat' ? defaults.chat : mode === 'persistent' ? defaults.persistentExecutor : defaults.agent;
   const executorModel = String(req.body?.model || req.body?.executorModel || defaultModel).trim();
   const reviewerModel = String(req.body?.reviewerModel || defaults.persistentReviewer).trim();

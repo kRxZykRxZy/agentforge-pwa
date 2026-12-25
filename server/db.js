@@ -204,8 +204,8 @@ export function listEvents(runId, after = 0, limit = 500) {
 }
 
 export function listConversations(limit = 30) {
-  return db.prepare(`SELECT c.*, (SELECT content FROM messages m WHERE m.conversation_id = c.id AND m.role = 'user'
-    ORDER BY m.created_at DESC LIMIT 1) AS last_message
+  return db.prepare(`SELECT c.*, (SELECT content FROM messages m WHERE m.conversation_id = c.id AND m.role IN ('user','assistant')
+    ORDER BY m.rowid DESC LIMIT 1) AS last_message
     FROM conversations c ORDER BY c.updated_at DESC LIMIT ?`).all(limit);
 }
 

@@ -27,3 +27,21 @@ test('sandbox resources parsed', () => {
   assert.equal(r.ramPercent, 25);
   assert.equal(r.diskPercent, 10);
 });
+test('embedding models removed from chat pickers', async () => {
+  const { isChatModel, filterChatModels } = await import('../server/features.js');
+  assert.equal(isChatModel('bge-m3'), false);
+  assert.equal(isChatModel('BAAI/bge-large-en'), false);
+  assert.equal(isChatModel('text-embedding-3-small'), false);
+  assert.equal(isChatModel('deepseek-v4-flash'), true);
+  assert.deepEqual(filterChatModels([{ id: 'bge-m3' }, { id: 'glm-5.3-flash' }]).map(m => m.id), ['glm-5.3-flash']);
+});
+test('resources scoped to sandbox limits not host', () => {
+  const r = parseSandboxResources('LOAD=2.00\nCORES=64\nMEM=60000 128000\nDISK=900000000 1000000000\nWORKSPACE_KB=1048576\n',
+    { cpu: 2, memory: 4, disk: 10 });
+  assert.equal(r.cores, 2);
+  assert.equal(r.cpuLoadPercent, 100);
+  assert.equal(r.ramTotalMb, 4096);
+  assert.equal(r.diskTotalMb, 10240);
+  assert.equal(r.diskUsedMb, 1024);
+  assert.equal(r.diskPercent, 10);
+});

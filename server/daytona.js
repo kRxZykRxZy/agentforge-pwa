@@ -466,6 +466,8 @@ async function runSandboxCommandNow(environment, command, {
 
 export async function readWorkspaceFile(environment, inputPath) {
   const absolute = safeWorkspacePath(inputPath);
+  const base = path.basename(absolute);
+  if (base.startsWith('.env') && base !== '.env.example') throw new Error('Environment files are hidden.');
   const stat = await runSandboxCommand(environment, `test -f ${shellQuote(absolute)} && wc -c < ${shellQuote(absolute)}`, { timeoutMs: 30000 });
   if (stat.exit_code !== 0) throw new Error('File not found.');
   const size = Number(stat.stdout.trim());
@@ -487,7 +489,7 @@ export async function writeWorkspaceFile(environment, inputPath, content) {
 export async function listWorkspaceFiles(environment, inputPath = '.', depth = 4) {
   const absolute = safeWorkspacePath(inputPath);
   const maxDepth = Math.max(1, Math.min(6, Number(depth) || 4));
-  const command = `find ${shellQuote(absolute)} -mindepth 1 -maxdepth ${maxDepth} \\( -type d \\( -name node_modules -o -name .git -o -name dist -o -name .cache \\) -prune \\) -o -printf '%y\\t%p\\t%s\\n' | sort | head -500`;
+  const command = `find ${shellQuote(absolute)} -mindepth 1 -maxdepth ${maxDepth} \\( -type d \\( -name node_modules -o -name .git -o -name dist -o -name .cache \\) -prune \\) -o \\( -type f -name '.env*' ! -name '.env.example' -prune \\) -o -printf '%y\\t%p\\t%s\\n' | sort | head -500`;
   const result = await runSandboxCommand(environment, command, { timeoutMs: 30000 });
   if (result.exit_code !== 0) throw new Error(result.stderr || 'Could not list workspace files.');
   const root = path.relative(WORKSPACE, absolute).split(path.sep).join('/') || '.';
@@ -523,7 +525,7 @@ export async function listWorkspaceFiles(environment, inputPath = '.', depth = 4
 export async function searchWorkspaceFiles(environment, query) {
   const value = String(query || '').trim();
   if (!value) throw new Error('Search query is required.');
-  const command = `grep -RniF --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=.cache -- ${shellQuote(value)} ${WORKSPACE} 2>/dev/null | head -100`;
+  const command = `grep -RniF --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=.cache --exclude='.env' --exclude='.env.*' -- ${shellQuote(value)} ${WORKSPACE} 2>/dev/null | head -100`;
   const result = await runSandboxCommand(environment, command, { timeoutMs: 30000 });
   const matches = [];
   for (const line of result.stdout.split(/\r?\n/).filter(Boolean)) {
@@ -666,7 +668,7 @@ export async function getSandboxResources(conversationId) {
   ].join('; ');
   const result = await withDeadline(
     sandbox.process.executeCommand(command, '/', undefined, 20), 30000, 'Reading sandbox resources');
-  return { state: sandbox.state, resources: parseSandboxResources(result.result || result.stdout || '') };
+  return { state: sandbox.state, resources: parseSandboxResources(result.result || result.stdout || '', SANDBOX_RESOURCES) };
 }
 
 // Idle auto-pause: periodically pause sandboxes whose conversation has
