@@ -29,4 +29,6 @@ npm run dev
 npm run check
 ```
 
-The Daytona SDK imports the public `node:22-bookworm-slim` image once, then creates one named persistent sandbox per Agent/Persistent conversation. The first sandbox boot installs Bash, Git, Python 3, curl, jq and build tools. Subsequent turns resume the same sandbox.
+Daytona is the v0 platform at daytona.io (`https://app.daytona.io/api`, SDK `v0` namespace) — a daytona.com (v2) key will not work. The SDK creates one named persistent sandbox per Agent/Persistent conversation from the public `node:22-bookworm-slim` image.
+
+FreeInference requests go through an in-memory FIFO queue (`server/freeinference-queue.js`): strictly one concurrent request, arrival order, with queue-wait and execution timeouts and cancellation. Queue stats are on `GET /api/status` as `freeInferenceQueue`. The first sandbox boot installs Bash, Git, Python 3, curl, jq and build tools. Subsequent turns resume the same sandbox.

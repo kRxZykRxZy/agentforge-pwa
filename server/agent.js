@@ -5,6 +5,9 @@ import {
 import { TOOL_DEFINITIONS, executeTool } from './tools.js';
 import { randomUUID } from 'node:crypto';
 import { getConversationEnvironment, pauseConversationSandbox, terminateConversationCommands } from './daytona.js';
+import { enqueueFreeInference, freeInferenceQueueStats } from './freeinference-queue.js';
+
+export { freeInferenceQueueStats };
 
 const baseURL = process.env.FREEINFERENCE_BASE_URL || 'https://freeinference.org/v1';
 const configuredToolLimit = Number(process.env.MAX_AGENT_TOOL_CALLS ?? 30);
@@ -26,9 +29,13 @@ function getClient() {
 }
 
 export async function fetchProviderModels() {
-  const client = getClient();
-  const result = await client.models.list();
-  return (result.data || []).map((model) => ({ id: model.id, owned_by: model.owned_by || null }));
+  // Every FreeInference request goes through the in-memory FIFO queue:
+  // strictly one concurrent request, in arrival order.
+  return enqueueFreeInference(async (signal) => {
+    const client = getClient();
+    const result = await client.models.list({ signal });
+    return (result.data || []).map((model) => ({ id: model.id, owned_by: model.owned_by || null }));
+  });
 }
 
 const agentSystemPrompt = `You are AgentForge, an autonomous software and research agent working inside a dedicated persistent Daytona Linux sandbox.
@@ -77,7 +84,7 @@ function safeJson(value, max = 18000) {
   return text.length > max ? `${text.slice(0, max)}\n...[output truncated]` : text;
 }
 
-async function streamCompletion({ model, messages, tools, responseFormat, signal, onToken }) {
+async function streamCompletionQueued({ model, messages, tools, responseFormat, signal, onToken }) {
   const client = getClient();
   const params = { model, messages, stream: true, max_tokens: 4096 };
   if (tools?.length) {
@@ -109,6 +116,15 @@ async function streamCompletion({ model, messages, tools, responseFormat, signal
     }
   }
   return { content, toolCalls: [...calls.values()], finishReason };
+}
+
+// The whole streamed request (not just its start) holds the single queue
+// slot, so FreeInference never sees two concurrent requests from AgentForge.
+async function streamCompletion(options) {
+  return enqueueFreeInference(
+    (signal) => streamCompletionQueued({ ...options, signal }),
+    { signal: options.signal }
+  );
 }
 
 function loadConversationMessages(conversationId, systemPrompt, limit = 80) {

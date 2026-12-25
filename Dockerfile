@@ -17,6 +17,7 @@ COPY mobile.css /tmp/mobile.css
 RUN npm install --include=dev react-markdown remark-gfm \
     && node --check server/daytona.js \
     && node --check server/daytona-auth.js \
+    && node --check server/freeinference-queue.js \
     && node --check server/tools.js \
     && node --check server/agent.js \
     && node --check server/index.js \

@@ -3,21 +3,19 @@ import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
 import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
 
-const IMAGE_NAME = 'agentforge-node22-bookworm';
+// Daytona v0 (daytona.io / app.daytona.io) — NOT the v2 platform at
+// daytona.com. The configured DAYTONA_API_KEY is a daytona.io organization
+// key, so every call goes through the SDK's `v0` namespace with the v0 API
+// URL. The v2 namespace (api.daytona.com) rejects this key with HTTP 401.
+const DAYTONA_API_URL = process.env.DAYTONA_V0_API_URL || 'https://app.daytona.io/api';
 const IMAGE_REF = 'node:22-bookworm-slim';
 const WORKSPACE = '/workspace';
-const SANDBOX_RESOURCES = {
-  cpu: 2,
-  cpuMax: 2,
-  memoryMib: 4096,
-  memoryMaxMib: 4096,
-  diskMib: 20480,
-  diskMaxMib: 20480
-};
+const SESSION_ID = 'agentforge-shell';
+// v0 resources are plain cpu cores / GiB.
+const SANDBOX_RESOURCES = { cpu: 2, memory: 4, disk: 20 };
 const contexts = new Map();
 const locks = new Map();
 let client;
-let imagePromise;
 let authCheckCache = null;
 let authCheckPromise = null;
 
@@ -27,8 +25,13 @@ function getClient() {
     throw new Error('DAYTONA_API_KEY is not configured on the AgentForge backend.');
   }
   // Pass the Render secret explicitly so the SDK cannot select a different
-  // credential source from its environment/configuration fallback.
-  client ||= new Daytona({ apiKey });
+  // credential source from its environment/configuration fallback. The v0
+  // namespace always targets app.daytona.io/api (DAYTONA_V0_API_URL is the
+  // only override, dev/non-prod); SDK 2.x refuses an apiUrl config field,
+  // and DAYTONA_API_URL is ignored for v0, so this key can never be sent
+  // to daytona.com through this client.
+  const target = process.env.DAYTONA_TARGET || undefined;
+  client ||= new Daytona({ apiKey, ...(target ? { target } : {}) }).v0;
   return client;
 }
 
@@ -39,13 +42,23 @@ export async function checkDaytonaAuth({ force = false } = {}) {
   if (authCheckPromise) return authCheckPromise;
   authCheckPromise = (async () => {
     try {
-      const key = await getClient().v2.currentApiKey();
+      // v0 has no current-key endpoint; listing sandboxes is the cheapest
+      // authenticated call and proves the daytona.io key is accepted.
+      // Direct HTTPS with a hard timeout so /api/status never hangs on it.
+      const probe = await fetch(`${DAYTONA_API_URL}/sandbox?limit=1`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!probe.ok) {
+        const error = new Error(`Daytona auth probe failed (HTTP ${probe.status})`);
+        error.statusCode = probe.status;
+        throw error;
+      }
       const result = {
         configured: true,
         authenticated: true,
         status: 'authenticated',
-        projectName: key?.context?.projectName || key?.context?.project_name || undefined,
-        orgName: key?.context?.orgName || key?.context?.org_name || undefined
+        apiUrl: DAYTONA_API_URL
       };
       authCheckCache = { checkedAt: Date.now(), result };
       return result;
@@ -71,10 +84,10 @@ function friendlyDaytonaError(error, stage) {
     requestId: typeof error?.requestId === 'string' ? error.requestId.slice(0, 120) : undefined
   });
   if (isDaytonaAuthError(error)) {
-    return new Error('Daytona authentication failed (HTTP 401). The DAYTONA_API_KEY configured on Render was rejected. Replace it with a current project API key from app.daytona.com (Sandboxes permission), with no quotes or Bearer prefix, then redeploy.');
+    return new Error('Daytona authentication failed (HTTP 401). The DAYTONA_API_KEY configured on Render was rejected. Replace it with a current organization API key from app.daytona.io/dashboard/keys (write:sandboxes permission), with no quotes or Bearer prefix, then redeploy.');
   }
   if (status === 403 || error?.name === 'DaytonaAuthorizationError') {
-    return new Error('Daytona denied sandbox access (HTTP 403). The API key needs Sandboxes permission in its project.');
+    return new Error('Daytona denied sandbox access (HTTP 403). The API key needs write:sandboxes permission in its organization.');
   }
   return error;
 }
@@ -94,19 +107,6 @@ async function withConversationLock(conversationId, callback) {
   }
 }
 
-async function ensureImage() {
-  if (!imagePromise) {
-    imagePromise = getClient().v2.images.pull(IMAGE_REF, {
-      name: IMAGE_NAME,
-      timeoutSeconds: 180
-    }).then(() => IMAGE_NAME).catch((error) => {
-      imagePromise = null;
-      throw error;
-    });
-  }
-  return imagePromise;
-}
-
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
@@ -120,20 +120,20 @@ function safeWorkspacePath(input = '.') {
 }
 
 async function ensureSandboxReady(sandbox) {
-  if (sandbox.state === 'paused' || sandbox.state === 'stopped') {
-    await sandbox.start(180);
+  if (sandbox.state === 'paused' || sandbox.state === 'stopped' || sandbox.state === 'archived') {
+    await sandbox.start(300);
   } else if (sandbox.state !== 'started') {
-    await sandbox.wait({ until: 'started', timeoutSeconds: 120 });
+    await sandbox.waitUntilStarted(300);
   }
 }
 
 async function ensureToolsInstalled(sandbox) {
-  const setup = await sandbox.exec(
+  const setup = await sandbox.process.executeCommand(
     "mkdir -p /workspace && if ! command -v bash >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bash git python3 python3-pip python3-venv curl jq procps unzip zip build-essential; fi && git config --global user.name 'AgentForge' && git config --global user.email 'agentforge@users.noreply.github.com'",
-    { timeoutSeconds: 600, executionTimeoutSeconds: 600 }
+    WORKSPACE, undefined, 600
   );
   if (setup.exitCode !== undefined && setup.exitCode !== 0) {
-    throw new Error(`Could not prepare the Daytona workspace: ${setup.stderr || setup.stdout || 'sandbox setup failed'}`);
+    throw new Error(`Could not prepare the Daytona workspace: ${setup.result || setup.artifacts?.stdout || 'sandbox setup failed'}`);
   }
 }
 
@@ -153,11 +153,11 @@ export async function getConversationEnvironment(conversationId) {
     if (!sandbox && row.daytona_sandbox_id) {
       stage = 'retrieve_existing_sandbox';
       try {
-        sandbox = await daytona.v2.get(row.daytona_sandbox_id);
+        sandbox = await daytona.get(row.daytona_sandbox_id);
       } catch (error) {
         if (!isDaytonaAccessError(error)) throw error;
         // A sandbox ID restored from Supabase may belong to an old Daytona
-        // project/key. If the current key itself is valid, drop the stale
+        // organization/key (or the old daytona.com v2 platform). If the current key itself is valid, drop the stale
         // reference and create a fresh sandbox instead of failing forever.
         const auth = await checkDaytonaAuth({ force: true });
         if (!auth.authenticated) throw error;
@@ -170,17 +170,20 @@ export async function getConversationEnvironment(conversationId) {
     }
 
     if (!sandbox) {
-      stage = 'pull_image';
-      const image = await ensureImage();
       stage = 'create_sandbox';
-      sandbox = await daytona.v2.create(image, {
+      // v0 create from a public image; Daytona builds a snapshot from it.
+      // autoStop/autoArchive/autoDelete disabled so the workspace persists
+      // across turns until explicitly deleted.
+      sandbox = await daytona.create({
         name: `agentforge-${conversationId}`,
-        persistent: true,
+        image: IMAGE_REF,
+        language: 'typescript',
         resources: SANDBOX_RESOURCES,
-        lifecyclePolicy: { timeoutSeconds: 86400, onTimeout: 'stop' },
-        waitSeconds: 120,
-        createTimeoutSeconds: 600
-      });
+        labels: { app: 'agentforge', conversation: String(conversationId) },
+        autoStopInterval: 0,
+        autoArchiveInterval: 0,
+        autoDeleteInterval: -1
+      }, { timeout: 600 });
     }
 
     stage = 'start_sandbox';
@@ -189,23 +192,26 @@ export async function getConversationEnvironment(conversationId) {
     await ensureToolsInstalled(sandbox);
 
     stage = 'connect_shell_session';
+    // v0 sessions are addressed by a caller-chosen ID and keep shell state
+    // (cwd/env) between executeSessionCommand calls.
     let session = cached?.session || null;
-    if (!session && row.daytona_session_id) {
+    const wantedSessionId = /^[A-Za-z0-9_-]{1,64}$/.test(row.daytona_session_id || '')
+      ? row.daytona_session_id : SESSION_ID;
+    if (!session) {
       try {
-        session = sandbox.process.connectSession(row.daytona_session_id);
-        await session.get();
+        await sandbox.process.getSession(wantedSessionId);
+        session = { id: wantedSessionId };
       } catch {
         session = null;
       }
     }
     if (!session) {
       stage = 'create_shell_session';
-      session = await sandbox.process.createSession({
-        cwd: WORKSPACE,
-        shell: '/bin/bash',
-        login: true,
-        tag: 'agentforge-shell'
-      });
+      await sandbox.process.createSession(wantedSessionId);
+      session = { id: wantedSessionId };
+      await sandbox.process.executeSessionCommand(session.id, {
+        command: `cd ${WORKSPACE} && export HOME=/root`
+      }, 60);
     }
 
     stage = 'save_sandbox_reference';
@@ -228,22 +234,29 @@ export async function runSandboxCommand(environment, command, {
   const workingDirectory = cwd ? safeWorkspacePath(cwd) : null;
   const source = workingDirectory ? `cd ${shellQuote(workingDirectory)} && ${command}` : String(command);
   const seconds = Math.max(1, Math.ceil(Number(timeoutMs) / 1000));
-  const result = await environment.session.run(source, {
-    timeoutSeconds: Math.max(30, seconds + 10),
-    executionTimeoutSeconds: seconds,
-    signal
-  });
-  const stdout = result.stdout || '';
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Command cancelled.');
+  let result;
+  try {
+    result = await environment.sandbox.process.executeSessionCommand(
+      environment.session.id, { command: source }, seconds
+    );
+  } catch (error) {
+    if (/timeout/i.test(error?.message || '')) {
+      return { exit_code: null, signal: null, stdout: '', stderr: '', duration_ms: Date.now() - startedAt, timed_out: true, output_truncated: false };
+    }
+    throw error;
+  }
+  const stdout = result.stdout ?? result.output ?? '';
   const stderr = result.stderr || '';
   if (stdout) onOutput?.({ stream: 'stdout', text: stdout });
   if (stderr) onOutput?.({ stream: 'stderr', text: stderr });
   return {
-    exit_code: result.exitCode ?? (result.reason === 'completed' ? 0 : null),
-    signal: result.signal || null,
+    exit_code: result.exitCode ?? null,
+    signal: null,
     stdout,
     stderr,
     duration_ms: Date.now() - startedAt,
-    timed_out: result.reason === 'timed_out',
+    timed_out: false,
     output_truncated: false
   };
 }
@@ -254,7 +267,7 @@ export async function readWorkspaceFile(environment, inputPath) {
   if (stat.exit_code !== 0) throw new Error('File not found.');
   const size = Number(stat.stdout.trim());
   if (size > 1024 * 1024) throw new Error('File is larger than 1 MB. Use shell commands to inspect it.');
-  const content = await environment.sandbox.fs.readText(absolute);
+  const content = (await environment.sandbox.fs.downloadFile(absolute)).toString('utf8');
   return { path: path.relative(WORKSPACE, absolute).split(path.sep).join('/'), content, size };
 }
 
@@ -264,7 +277,7 @@ export async function writeWorkspaceFile(environment, inputPath, content) {
   const bytes = Buffer.byteLength(content, 'utf8');
   if (bytes > 1024 * 1024) throw new Error('File content exceeds 1 MB.');
   await runSandboxCommand(environment, `mkdir -p ${shellQuote(path.dirname(absolute))}`, { timeoutMs: 30000 });
-  await environment.sandbox.fs.writeText(absolute, content);
+  await environment.sandbox.fs.uploadFile(Buffer.from(content, 'utf8'), absolute);
   return { ok: true, path: path.relative(WORKSPACE, absolute).split(path.sep).join('/'), bytes };
 }
 
@@ -328,10 +341,14 @@ export async function pauseConversationSandbox(conversationId) {
     const row = db.prepare('SELECT daytona_sandbox_id FROM conversations WHERE id = ?').get(conversationId);
     if (!row?.daytona_sandbox_id) return { paused: false, reason: 'no_sandbox' };
     let sandbox = contexts.get(conversationId)?.sandbox || null;
-    if (!sandbox) sandbox = await getClient().v2.get(row.daytona_sandbox_id);
-    if (sandbox.state !== 'started' && sandbox.state !== 'paused') await sandbox.refreshData();
-    if (sandbox.state === 'started') await sandbox.stop(120);
-    return { paused: sandbox.state === 'stopped', state: sandbox.state };
+    if (!sandbox) sandbox = await getClient().get(row.daytona_sandbox_id);
+    await sandbox.refreshData();
+    if (sandbox.state === 'started') {
+      try { await sandbox.pause(180); }
+      catch { await sandbox.stop(180); }
+      await sandbox.refreshData();
+    }
+    return { paused: sandbox.state === 'paused' || sandbox.state === 'stopped', state: sandbox.state };
   });
 }
 
@@ -345,7 +362,7 @@ export async function terminateConversationCommands(conversationId) {
   const environment = contexts.get(conversationId);
   if (!environment) return;
   try {
-    await environment.sandbox.process.killAll({ tag: 'agentforge-shell', timeoutSeconds: 10 });
+    await environment.sandbox.process.deleteSession(environment.session.id);
   } catch (error) {
     console.warn('Could not terminate Daytona shell processes:', error?.message || error);
   }
@@ -360,12 +377,8 @@ export async function listManagedEnvironments() {
   const linked = new Map(db.prepare('SELECT id, title, mode, daytona_sandbox_id, updated_at FROM conversations WHERE daytona_sandbox_id IS NOT NULL').all()
     .map((row) => [row.daytona_sandbox_id, row]));
   const environments = [];
-  // @daytona/sdk v2 list() returns a paginated { items, nextCursor } result,
-  // not an async iterable. Follow every page so the manager shows all sandboxes.
-  let cursor;
-  do {
-    const page = await daytona.v2.list({ ...(cursor ? { cursor } : {}), limit: 100 });
-    for (const sandbox of page.items || []) {
+  // v0 list() is an async iterator over every sandbox in the organization.
+  for await (const sandbox of daytona.list()) {
       const name = String(sandbox.name || '');
       if (!name.startsWith('agentforge-')) continue;
       const conversation = linked.get(sandbox.id) || null;
@@ -380,16 +393,14 @@ export async function listManagedEnvironments() {
         mode: conversation?.mode || null,
         managed: Boolean(conversation)
       });
-    }
-    cursor = page.nextCursor || undefined;
-  } while (cursor);
+  }
   return environments.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   } catch (error) { throw friendlyDaytonaError(error, 'list_environments'); }
 }
 
 export async function deleteManagedEnvironment(sandboxId) {
   try {
-  const sandbox = await getClient().v2.get(sandboxId);
+  const sandbox = await getClient().get(sandboxId);
   if (!String(sandbox.name || '').startsWith('agentforge-')) {
     throw new Error('Only AgentForge-managed Daytona sandboxes can be deleted here.');
   }

@@ -13,7 +13,7 @@ import {
   listConversations, listRuns, emitEvent, listEvents, onRunEvent, onRunMessage, getActiveRunForConversation,
   getActivePersistentRuns
 } from './db.js';
-import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults } from './agent.js';
+import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults, freeInferenceQueueStats } from './agent.js';
 import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment, checkDaytonaAuth } from './daytona.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -88,6 +88,7 @@ app.get('/api/status', async (req, res) => {
     apiKeyReady: Boolean(process.env.FREEINFERENCE_API_KEY && !/replace|your[-_ ]?key/i.test(process.env.FREEINFERENCE_API_KEY)),
     daytonaReady: (await checkDaytonaAuth()).authenticated,
     daytonaAuth: await checkDaytonaAuth(),
+    freeInferenceQueue: freeInferenceQueueStats(),
     providerBaseUrl: process.env.FREEINFERENCE_BASE_URL || 'https://freeinference.org/v1',
     defaults,
     maxPersistentHours: maxHours,
