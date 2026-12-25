@@ -14,7 +14,7 @@ import {
   getActivePersistentRuns
 } from './db.js';
 import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults } from './agent.js';
-import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment } from './daytona.js';
+import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment, checkDaytonaAuth } from './daytona.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -77,7 +77,7 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.get('/api/status', (req, res) => {
+app.get('/api/status', async (req, res) => {
   let authenticated = !appPassword;
   if (appPassword && req.cookies?.agentforge_session) {
     try { jwt.verify(req.cookies.agentforge_session, sessionSecret); authenticated = true; } catch { authenticated = false; }
@@ -86,7 +86,8 @@ app.get('/api/status', (req, res) => {
     requiresAuth: Boolean(appPassword),
     authenticated,
     apiKeyReady: Boolean(process.env.FREEINFERENCE_API_KEY && !/replace|your[-_ ]?key/i.test(process.env.FREEINFERENCE_API_KEY)),
-    daytonaReady: Boolean(process.env.DAYTONA_API_KEY),
+    daytonaReady: (await checkDaytonaAuth()).authenticated,
+    daytonaAuth: await checkDaytonaAuth(),
     providerBaseUrl: process.env.FREEINFERENCE_BASE_URL || 'https://freeinference.org/v1',
     defaults,
     maxPersistentHours: maxHours,

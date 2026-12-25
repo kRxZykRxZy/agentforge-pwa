@@ -1,6 +1,7 @@
 import { Daytona } from '@daytona/sdk';
 import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
+import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
 
 const IMAGE_NAME = 'agentforge-node22-bookworm';
 const IMAGE_REF = 'node:22-bookworm-slim';
@@ -17,9 +18,11 @@ const contexts = new Map();
 const locks = new Map();
 let client;
 let imagePromise;
+let authCheckCache = null;
+let authCheckPromise = null;
 
 function getClient() {
-  const apiKey = process.env.DAYTONA_API_KEY?.trim();
+  const apiKey = normalizeDaytonaApiKey(process.env.DAYTONA_API_KEY);
   if (!apiKey) {
     throw new Error('DAYTONA_API_KEY is not configured on the AgentForge backend.');
   }
@@ -27,6 +30,53 @@ function getClient() {
   // credential source from its environment/configuration fallback.
   client ||= new Daytona({ apiKey });
   return client;
+}
+
+export async function checkDaytonaAuth({ force = false } = {}) {
+  const apiKey = normalizeDaytonaApiKey(process.env.DAYTONA_API_KEY);
+  if (!apiKey) return { configured: false, authenticated: false, status: 'missing' };
+  if (!force && authCheckCache && Date.now() - authCheckCache.checkedAt < 30000) return authCheckCache.result;
+  if (authCheckPromise) return authCheckPromise;
+  authCheckPromise = (async () => {
+    try {
+      const key = await getClient().v2.currentApiKey();
+      const result = {
+        configured: true,
+        authenticated: true,
+        status: 'authenticated',
+        projectName: key?.context?.projectName || key?.context?.project_name || undefined,
+        orgName: key?.context?.orgName || key?.context?.org_name || undefined
+      };
+      authCheckCache = { checkedAt: Date.now(), result };
+      return result;
+    } catch (error) {
+      const status = daytonaErrorStatus(error);
+      const result = { configured: true, authenticated: false, status: status === 401 ? 'rejected' : 'error', httpStatus: status };
+      authCheckCache = { checkedAt: Date.now(), result };
+      return result;
+    } finally {
+      authCheckPromise = null;
+    }
+  })();
+  return authCheckPromise;
+}
+
+function friendlyDaytonaError(error, stage) {
+  const status = daytonaErrorStatus(error);
+  console.error('[Daytona] operation failed', {
+    stage,
+    name: typeof error?.name === 'string' ? error.name : 'Error',
+    status,
+    code: typeof error?.code === 'string' ? error.code.slice(0, 80) : undefined,
+    requestId: typeof error?.requestId === 'string' ? error.requestId.slice(0, 120) : undefined
+  });
+  if (isDaytonaAuthError(error)) {
+    return new Error('Daytona authentication failed (HTTP 401). The DAYTONA_API_KEY configured on Render was rejected. Replace it with a current project API key from app.daytona.com (Sandboxes permission), with no quotes or Bearer prefix, then redeploy.');
+  }
+  if (status === 403 || error?.name === 'DaytonaAuthorizationError') {
+    return new Error('Daytona denied sandbox access (HTTP 403). The API key needs Sandboxes permission in its project.');
+  }
+  return error;
 }
 
 async function withConversationLock(conversationId, callback) {
@@ -105,7 +155,17 @@ export async function getConversationEnvironment(conversationId) {
       try {
         sandbox = await daytona.v2.get(row.daytona_sandbox_id);
       } catch (error) {
-        if (error?.statusCode !== 404 && error?.code !== 'NOT_FOUND') throw error;
+        if (!isDaytonaAccessError(error)) throw error;
+        // A sandbox ID restored from Supabase may belong to an old Daytona
+        // project/key. If the current key itself is valid, drop the stale
+        // reference and create a fresh sandbox instead of failing forever.
+        const auth = await checkDaytonaAuth({ force: true });
+        if (!auth.authenticated) throw error;
+        console.warn('[Daytona] stored sandbox is inaccessible with the current key; creating a replacement', { status: daytonaErrorStatus(error) });
+        setConversationSandbox(conversationId, null, null);
+        row.daytona_sandbox_id = null;
+        row.daytona_session_id = null;
+        sandbox = null;
       }
     }
 
@@ -154,23 +214,7 @@ export async function getConversationEnvironment(conversationId) {
     contexts.set(conversationId, environment);
     return environment;
   }); } catch (error) {
-    const status = error?.statusCode ?? error?.status ?? error?.response?.status;
-    // Log diagnostic metadata only. Never log the API key, request headers,
-    // response body, or raw SDK error message.
-    console.error('[Daytona] workspace operation failed', {
-      stage,
-      name: typeof error?.name === 'string' ? error.name : 'Error',
-      status: Number.isInteger(status) ? status : undefined,
-      code: typeof error?.code === 'string' ? error.code.slice(0, 80) : undefined,
-      requestId: typeof error?.requestId === 'string' ? error.requestId.slice(0, 120) : undefined
-    });
-    if (status === 401 || error?.name === 'DaytonaAuthenticationError') {
-      throw new Error('Daytona authentication failed (HTTP 401). The DAYTONA_API_KEY configured on Render was rejected. Check that it is valid, not expired, and issued for the Daytona project that owns these sandboxes.');
-    }
-    if (status === 403 || error?.name === 'DaytonaAuthorizationError') {
-      throw new Error('Daytona denied sandbox access (HTTP 403). The API key needs permission to create and use sandboxes in its project.');
-    }
-    throw error;
+    throw friendlyDaytonaError(error, stage);
   }
 }
 
@@ -311,6 +355,7 @@ export async function terminateConversationCommands(conversationId) {
 
 
 export async function listManagedEnvironments() {
+  try {
   const daytona = getClient();
   const linked = new Map(db.prepare('SELECT id, title, mode, daytona_sandbox_id, updated_at FROM conversations WHERE daytona_sandbox_id IS NOT NULL').all()
     .map((row) => [row.daytona_sandbox_id, row]));
@@ -339,9 +384,11 @@ export async function listManagedEnvironments() {
     cursor = page.nextCursor || undefined;
   } while (cursor);
   return environments.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  } catch (error) { throw friendlyDaytonaError(error, 'list_environments'); }
 }
 
 export async function deleteManagedEnvironment(sandboxId) {
+  try {
   const sandbox = await getClient().v2.get(sandboxId);
   if (!String(sandbox.name || '').startsWith('agentforge-')) {
     throw new Error('Only AgentForge-managed Daytona sandboxes can be deleted here.');
@@ -357,4 +404,5 @@ export async function deleteManagedEnvironment(sandboxId) {
     setConversationSandbox(linked.id, null, null);
   }
   return { deleted: true, sandboxId };
+  } catch (error) { throw friendlyDaytonaError(error, 'delete_environment'); }
 }
