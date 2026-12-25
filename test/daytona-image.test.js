@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Image } from '@daytona/sdk/v0';
 import {
   buildWorkspaceImage,
   isMissingBashError,
@@ -9,19 +8,17 @@ import {
 } from '../server/daytona-image.js';
 import { getOrCreateConversationSandbox, sandboxBaseName } from '../server/daytona-sandbox.js';
 
-test('workspace image is full node image with bash baked in at build time', () => {
+test('workspace image is the prebuilt full node image, no apt build', () => {
   assert.equal(WORKSPACE_IMAGE_REF, 'node:22-bookworm');
   assert.ok(!WORKSPACE_IMAGE_REF.includes('slim'));
-  const dockerfile = buildWorkspaceImage(Image).dockerfile;
-  assert.match(dockerfile, /^FROM node:22-bookworm$/m);
-  assert.match(dockerfile, /apt-get install -y -qq bash git python3/);
-  assert.match(dockerfile, /ln -sf "\$\(command -v bash\)" \/usr\/bin\/bash/);
-  assert.match(dockerfile, /test -x \/usr\/bin\/bash/);
+  // Plain registry reference: Daytona snapshots it directly, no
+  // declarative Dockerfile / apt-get build step that can fail.
+  assert.equal(buildWorkspaceImage(), 'node:22-bookworm');
 });
 
-test('runtime setup command is sh-compatible and does not apt-install', () => {
-  assert.ok(!WORKSPACE_SETUP_COMMAND.includes('apt-get'));
+test('runtime setup repairs /usr/bin/bash path and installs only if missing', () => {
   assert.match(WORKSPACE_SETUP_COMMAND, /\[ ! -x \/usr\/bin\/bash \]/);
+  assert.match(WORKSPACE_SETUP_COMMAND, /command -v git/);
 });
 
 test('detects the missing-bash toolbox error', () => {

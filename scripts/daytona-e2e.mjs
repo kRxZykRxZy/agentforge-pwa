@@ -4,7 +4,6 @@
 // Usage: DAYTONA_API_KEY=<key> node scripts/daytona-e2e.mjs
 // The key is read from the environment only and is never printed.
 import { Daytona } from '@daytona/sdk';
-import { Image } from '@daytona/sdk/v0';
 import { buildWorkspaceImage } from '../server/daytona-image.js';
 import { normalizeDaytonaApiKey } from '../server/daytona-auth.js';
 
@@ -21,7 +20,7 @@ try {
   console.log(`Creating sandbox ${name} (image build may take a few minutes)...`);
   sandbox = await daytona.create({
     name,
-    image: buildWorkspaceImage(Image),
+    image: buildWorkspaceImage(),
     language: 'typescript',
     resources: { cpu: 2, memory: 4, disk: 10 },
     labels: { app: 'agentforge', purpose: 'e2e' },

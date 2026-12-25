@@ -1,5 +1,4 @@
 import { Daytona } from '@daytona/sdk';
-import { Image } from '@daytona/sdk/v0';
 import { buildWorkspaceImage, isMissingBashError, WORKSPACE_SETUP_COMMAND } from './daytona-image.js';
 import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
@@ -191,12 +190,12 @@ export async function getConversationEnvironment(conversationId) {
       sandbox = null;
     }
 
-    // Declarative image with bash/tools baked in (see daytona-image.js);
+    // Prebuilt full Node image with bash/tools (see daytona-image.js);
     // autoStop/autoArchive/autoDelete disabled so the workspace persists
     // across turns until explicitly deleted.
     const createParams = (name) => ({
       name,
-      image: buildWorkspaceImage(Image),
+      image: buildWorkspaceImage(),
       language: 'typescript',
       resources: SANDBOX_RESOURCES,
       labels: { app: 'agentforge', conversation: String(conversationId) },
@@ -232,7 +231,7 @@ export async function getConversationEnvironment(conversationId) {
       if (!error?.missingBash) throw error;
       // Existing sandbox from the old slim image: no /usr/bin/bash, and
       // the toolbox cannot run anything to fix it. Replace it with a
-      // fresh sandbox from the bash-baked image (unique suffixed name,
+      // fresh sandbox from the full Node image (unique suffixed name,
       // broken one excluded from reuse), then prepare that instead.
       console.warn('[Daytona] sandbox has no /usr/bin/bash; replacing it', { sandboxId: sandbox.id });
       const broken = sandbox;

@@ -3,34 +3,26 @@
 // option in the v0 SDK. The previous node:22-bookworm-slim image produced
 // sandboxes where that path does not exist, so workspace preparation died
 // with: fork/exec /usr/bin/bash: no such file or directory
-// and bash could not be installed at runtime because the installer itself
-// needs bash to run. Fix: build the sandbox image declaratively from the
-// full (non-slim) Node image and bake bash + tools in at image-build time,
-// guaranteeing /usr/bin/bash exists before any command runs.
+// A declarative apt-get image build on top of the full image also failed
+// (exit 1), so use the prebuilt full node:22-bookworm image as-is: it
+// already ships bash (/usr/bin/bash), git, curl and build tools, and
+// Daytona snapshots it directly with no build steps.
 
 export const WORKSPACE_IMAGE_REF = 'node:22-bookworm';
 
-export const WORKSPACE_IMAGE_BUILD_COMMAND = [
-  'apt-get update -qq',
-  'DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bash git python3 python3-pip python3-venv curl jq procps unzip zip build-essential ca-certificates',
-  // Guarantee the exact path the Daytona toolbox execs, whatever the
-  // base image's usrmerge layout.
-  'ln -sf "$(command -v bash)" /usr/bin/bash',
-  'test -x /usr/bin/bash',
-  'mkdir -p /workspace',
-  'rm -rf /var/lib/apt/lists/*'
-].join(' && ');
-
-// Runtime setup stays POSIX-sh compatible and only verifies/repairs; the
-// image build above is what actually provides bash and the tools.
+// Runtime setup: bash exists in this image, so the toolbox can run this.
+// Only installs anything if a tool is unexpectedly missing.
 export const WORKSPACE_SETUP_COMMAND =
   'mkdir -p /workspace && ' +
   'if [ ! -x /usr/bin/bash ] && command -v bash >/dev/null 2>&1; then ln -sf "$(command -v bash)" /usr/bin/bash; fi && ' +
+  'if ! command -v git >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then ' +
+  'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git python3 python3-pip python3-venv curl jq procps unzip zip; fi && ' +
   "git config --global user.name 'AgentForge' && " +
   "git config --global user.email 'agentforge@users.noreply.github.com'";
 
-export function buildWorkspaceImage(Image) {
-  return Image.base(WORKSPACE_IMAGE_REF).runCommands(WORKSPACE_IMAGE_BUILD_COMMAND);
+// Prebuilt public image reference; no declarative build / apt at build time.
+export function buildWorkspaceImage() {
+  return WORKSPACE_IMAGE_REF;
 }
 
 export function isMissingBashError(error) {
