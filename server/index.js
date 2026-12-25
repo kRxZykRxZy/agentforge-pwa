@@ -16,7 +16,9 @@ import {
 import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults, freeInferenceQueueStats } from './agent.js';
 import { compactionThresholdTokens } from './context.js';
 import { aggregateUsage } from './features.js';
-import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment, checkDaytonaAuth, getSandboxResources, startIdleAutoPause } from './daytona.js';
+import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment, checkDaytonaAuth, getSandboxResources, startIdleAutoPause, runSandboxCommand } from './daytona.js';
+import { toolCatalog, secretStatus } from './tools.js';
+import { normalizeMcpServer, publicMcpServer, testMcpServer } from './mcp.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -377,6 +379,25 @@ app.put('/api/workspace/file', async (req, res) => {
       writeWorkspaceFile(environment, req.body?.path || '', req.body?.content || ''));
     res.json(data);
   } catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Could not write Daytona file.' }); }
+});
+
+app.get('/api/mcp-servers', (_req,res)=>res.json({servers:db.prepare('SELECT * FROM mcp_servers ORDER BY created_at DESC').all().map(publicMcpServer)}));
+app.post('/api/mcp-servers', (req,res)=>{try{const data=normalizeMcpServer(req.body);const id=crypto.randomUUID();const now=new Date().toISOString();db.prepare('INSERT INTO mcp_servers (id,name,url,headers_json,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?)').run(id,data.name,data.url,JSON.stringify(data.headers),data.enabled,now,now);res.status(201).json({server:publicMcpServer(db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(id))})}catch(e){res.status(400).json({error:e.message})}});
+app.patch('/api/mcp-servers/:id', (req,res)=>{const row=db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(req.params.id);if(!row)return res.status(404).json({error:'MCP server not found.'});try{const data=normalizeMcpServer({name:req.body?.name??row.name,url:req.body?.url??row.url,headers:req.body?.headers??JSON.parse(row.headers_json||'{}'),enabled:req.body?.enabled??Boolean(row.enabled)});db.prepare('UPDATE mcp_servers SET name=?,url=?,headers_json=?,enabled=?,updated_at=? WHERE id=?').run(data.name,data.url,JSON.stringify(data.headers),data.enabled,new Date().toISOString(),row.id);res.json({server:publicMcpServer(db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(row.id))})}catch(e){res.status(400).json({error:e.message})}});
+app.delete('/api/mcp-servers/:id', (req,res)=>{const r=db.prepare('DELETE FROM mcp_servers WHERE id=?').run(req.params.id);res.status(r.changes?200:404).json(r.changes?{ok:true}:{error:'MCP server not found.'})});
+app.post('/api/mcp-servers/:id/test', async(req,res)=>{const row=db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(req.params.id);if(!row)return res.status(404).json({error:'MCP server not found.'});try{const result=await testMcpServer({url:row.url,headers:JSON.parse(row.headers_json||'{}')});db.prepare('UPDATE mcp_servers SET last_status=?,last_tools_json=?,last_tested_at=?,updated_at=? WHERE id=?').run('connected',JSON.stringify(result.tools),new Date().toISOString(),new Date().toISOString(),row.id);res.json(result)}catch(e){db.prepare('UPDATE mcp_servers SET last_status=?,last_tested_at=?,updated_at=? WHERE id=?').run('error: '+e.message.slice(0,240),new Date().toISOString(),new Date().toISOString(),row.id);res.status(502).json({error:e.message})}});
+
+app.get('/api/tools', (_req, res) => res.json({ tools: toolCatalog(), secrets: secretStatus() }));
+
+app.post('/api/workspace/terminal', async (req, res) => {
+  const command = String(req.body?.command || '').trim();
+  if (!command) return res.status(400).json({ error: 'Command is required.' });
+  if (command.length > 4000) return res.status(413).json({ error: 'Command is too long.' });
+  try {
+    const data = await withWorkspace(req.body?.conversationId, (environment) =>
+      runSandboxCommand(environment, command, { cwd: req.body?.cwd || undefined, timeoutMs: Math.min(120000, Math.max(1000, Number(req.body?.timeoutMs) || 60000)) }));
+    res.json(data);
+  } catch (error) { res.status(400).json({ error: error instanceof Error ? error.message : 'Terminal command failed.' }); }
 });
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));

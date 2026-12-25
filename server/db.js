@@ -89,6 +89,11 @@ CREATE TABLE IF NOT EXISTS context_compactions (
   through_seq INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, headers_json TEXT NOT NULL DEFAULT '{}',
+  enabled INTEGER NOT NULL DEFAULT 1, last_status TEXT, last_tools_json TEXT, last_tested_at TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
 `);
 
 const runColumns = new Set(db.prepare('PRAGMA table_info(runs)').all().map((column) => column.name));

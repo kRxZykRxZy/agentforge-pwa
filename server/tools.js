@@ -125,6 +125,23 @@ export const TOOL_DEFINITIONS = [
   }
 ];
 
+export function toolCatalog() {
+  return TOOL_DEFINITIONS.map(tool => ({
+    name: tool.function.name,
+    description: tool.function.description,
+    parameters: Object.keys(tool.function.parameters?.properties || {}),
+    required: tool.function.parameters?.required || []
+  }));
+}
+
+export function secretStatus(env = process.env) {
+  return [
+    ['FREEINFERENCE_API_KEY','FreeInference'],['DAYTONA_API_KEY','Daytona'],['APP_PASSWORD','Workspace password'],
+    ['SESSION_SECRET','Session secret'],['SUPABASE_STATE_ENDPOINT','Supabase state'],['AGENTFORGE_INTERNAL_KEY','Internal key'],
+    ['GITHUB_TOKEN','GitHub token']
+  ].map(([name,label]) => ({ name, label, configured: Boolean(env[name]) }));
+}
+
 export async function executeTool(name, args, signal, onOutput, environment) {
   if (!environment && name !== 'search_web') {
     throw new Error('This tool requires an active Daytona conversation workspace.');

@@ -7,11 +7,15 @@ import {
   Clock3, Code2, Cpu, FileCode2, FileText, Folder, FolderOpen, Gauge, LoaderCircle,
   Bell, BellRing, ListChecks, LockKeyhole, MessageSquare, Server, Trash2,
   Pause, Play, Plus, RefreshCw, Send, Settings2, ShieldCheck, Sparkles,
-  Square, Terminal, Wrench, X, Zap, Search, Star, ArrowLeft, CheckCheck, Settings, CircleDot, MessageSquarePlus, MoreVertical
+  Square, Terminal, Wrench, X, Zap, Search, Star, ArrowLeft, CheckCheck, Settings, MessageSquarePlus, MoreVertical, Eye, Brain, Github, KeyRound, PlugZap, BarChart3
 } from 'lucide-react';
 
 type Mode = 'chat' | 'agent' | 'persistent';
-type View = 'workspace' | 'files' | 'activity' | 'environments' | 'settings';
+type View = 'workspace' | 'tools' | 'environments' | 'settings';
+type ToolTab = 'tools' | 'files' | 'terminal' | 'preview' | 'usage' | 'memory' | 'github' | 'secrets' | 'mcps';
+type ToolInfo = { name: string; description: string; parameters: string[]; required: string[] };
+type SecretInfo = { name: string; label: string; configured: boolean };
+type McpServer = { id: string; name: string; url: string; enabled: boolean; headerNames: string[]; last_status?: string | null; last_tested_at?: string | null; tools: Array<{name:string;description:string}> };
 type ChatFilter = 'all' | 'running' | 'persistent' | 'favourites';
 type RunStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'awaiting_approval';
 type Model = { id: string; owned_by?: string | null };
@@ -163,6 +167,18 @@ function App() {
   const [chatSearch, setChatSearch] = useState('');
   const [mobilePane, setMobilePane] = useState<'list' | 'chat'>('list');
   const [favourites, setFavourites] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem('agentforge:favourites') || '[]'); } catch { return []; } });
+  const [toolTab, setToolTab] = useState<ToolTab>('tools');
+  const [toolCatalog, setToolCatalog] = useState<ToolInfo[]>([]);
+  const [secretInfos, setSecretInfos] = useState<SecretInfo[]>([]);
+  const [terminalCommand, setTerminalCommand] = useState('pwd && ls -la');
+  const [terminalOutput, setTerminalOutput] = useState('');
+  const [terminalRunning, setTerminalRunning] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState(() => localStorage.getItem('agentforge:previewUrl') || '');
+  const [memoryItems, setMemoryItems] = useState<Array<{id:string;kind:string;title:string;body:string}>>(() => { try { return JSON.parse(localStorage.getItem('agentforge:memorySkills') || '[]'); } catch { return []; } });
+  const [memoryTitle, setMemoryTitle] = useState(''); const [memoryBody, setMemoryBody] = useState(''); const [memoryKind, setMemoryKind] = useState('Memory');
+  const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
+  const [mcpName, setMcpName] = useState(''); const [mcpUrl, setMcpUrl] = useState(''); const [mcpHeaders, setMcpHeaders] = useState('{}');
+  const [mcpBusy, setMcpBusy] = useState<string | null>(null);
   const [deleteModal, setDeleteModal] = useState<{ title: string; body: string; confirmLabel: string; action: () => Promise<void> } | null>(null);
   const [lastSeen, setLastSeen] = useState<Record<string, string>>(() => { try { return JSON.parse(localStorage.getItem('agentforge:lastSeen') || '{}'); } catch { return {}; } });
   const streamRef = useRef<WebSocket | null>(null);
@@ -230,6 +246,53 @@ function App() {
     catch (err) { setError(err instanceof Error ? err.message : 'Could not load environments.'); }
     finally { setEnvironmentsLoading(false); }
   }, []);
+
+
+  const loadToolsPage = useCallback(async () => {
+    try {
+      const [toolsResult, mcpResult] = await Promise.all([
+        jsonFetch<{ tools: ToolInfo[]; secrets: SecretInfo[] }>('/api/tools'),
+        jsonFetch<{ servers: McpServer[] }>('/api/mcp-servers')
+      ]);
+      setToolCatalog(toolsResult.tools); setSecretInfos(toolsResult.secrets); setMcpServers(mcpResult.servers);
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not load tools.'); }
+  }, []);
+  const runTerminal = async (command = terminalCommand) => {
+    if (!conversationId) { setError('Select an Agent or Persistent chat first.'); return; }
+    setTerminalRunning(true); setTerminalOutput('$ ' + command + '\n');
+    try {
+      const result = await jsonFetch<{ stdout?: string; stderr?: string; exit_code?: number }>('/api/workspace/terminal', { method: 'POST', body: JSON.stringify({ conversationId, command }) });
+      setTerminalOutput('$ ' + command + '\n' + (result.stdout || '') + (result.stderr ? '\n[stderr]\n' + result.stderr : '') + '\n[exit ' + (result.exit_code ?? 0) + ']');
+    } catch (err) { setTerminalOutput('$ ' + command + '\n' + (err instanceof Error ? err.message : 'Command failed.')); }
+    finally { setTerminalRunning(false); }
+  };
+  const saveMemoryItems = (items: typeof memoryItems) => { setMemoryItems(items); localStorage.setItem('agentforge:memorySkills', JSON.stringify(items)); };
+  const addMcpServer = async () => {
+    setMcpBusy('new');
+    try {
+      await jsonFetch('/api/mcp-servers', { method: 'POST', body: JSON.stringify({ name: mcpName, url: mcpUrl, headers: mcpHeaders, enabled: true }) });
+      setMcpName(''); setMcpUrl(''); setMcpHeaders('{}'); await loadToolsPage();
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not connect MCP server.'); }
+    finally { setMcpBusy(null); }
+  };
+  const updateMcpServer = async (server: McpServer, patch: Record<string, unknown>) => {
+    setMcpBusy(server.id);
+    try { await jsonFetch('/api/mcp-servers/' + server.id, { method: 'PATCH', body: JSON.stringify(patch) }); await loadToolsPage(); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Could not update MCP server.'); }
+    finally { setMcpBusy(null); }
+  };
+  const testMcpServer = async (server: McpServer) => {
+    setMcpBusy(server.id);
+    try { await jsonFetch('/api/mcp-servers/' + server.id + '/test', { method: 'POST', body: '{}' }); }
+    catch (err) { setError(err instanceof Error ? err.message : 'MCP test failed.'); }
+    finally { setMcpBusy(null); loadToolsPage(); }
+  };
+  const deleteMcpServer = async (server: McpServer) => {
+    setMcpBusy(server.id);
+    try { await jsonFetch('/api/mcp-servers/' + server.id, { method: 'DELETE' }); await loadToolsPage(); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Could not delete MCP server.'); }
+    finally { setMcpBusy(null); }
+  };
 
   const deleteEnvironment = (environment: Environment) => {
     setDeleteModal({ title: 'Delete sandbox?', body: 'Permanently delete sandbox ' + environment.name + ' and everything in it? This cannot be undone.', confirmLabel: 'Delete sandbox', action: () => performDeleteEnvironment(environment) });
@@ -537,7 +600,7 @@ function App() {
     try {
       if (!conversationId) throw new Error('Select an Agent or Persistent conversation first.');
       const result = await jsonFetch<{ content: string }>(`/api/workspace/file?conversationId=${encodeURIComponent(conversationId)}&path=${encodeURIComponent(entry.path)}`);
-      setFileContent(result.content); setView('files');
+      setFileContent(result.content); setToolTab('files'); setView('tools');
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not open file.'); }
     finally { setFileLoading(false); }
   };
@@ -677,8 +740,7 @@ function App() {
     setView(next); setMobileNav(false);
     if (next === 'workspace') setMobilePane('list');
     if (next === 'environments') loadEnvironments();
-    if (next === 'activity') loadRuns().catch(() => undefined);
-    if (next === 'files') loadTree();
+    if (next === 'tools') { loadRuns().catch(() => undefined); loadTree(); loadToolsPage(); if (conversationId) loadContextUsage(conversationId); }
   };
 
   return (
@@ -755,11 +817,11 @@ function App() {
               <strong>{activeConversation?.title || (mode === 'chat' ? 'New chat' : mode === 'agent' ? 'New agent' : 'New persistent')}</strong>
               <small>{runLive ? 'is working…' : currentModel}{contextUsage ? ` · context ${Math.round(contextUsage.estimatedTokens / 1000)}k/${Math.round(contextUsage.thresholdTokens / 1000)}k (${contextUsage.percent}%)${contextUsage.cachedShare != null ? ' · ' + Math.round(contextUsage.cachedShare) + '% cached' : ''}` : ''}</small>
             </div>
-          </> : <div className="wa-header-main"><strong>{view === 'files' ? 'Files' : view === 'activity' ? 'Updates' : view === 'environments' ? 'Environments' : 'Settings'}</strong><small>AgentForge</small></div>}
+          </> : <div className="wa-header-main"><strong>{view === 'tools' ? 'Tools' : view === 'environments' ? 'Environments' : 'Settings'}</strong><small>AgentForge</small></div>}
           <div className="topbar-right wa-header-actions">
             <span className={`health-dot ${status?.apiKeyReady ? 'online' : 'offline'}`} title={status?.apiKeyReady ? 'Provider connected' : 'API key needed'} />
             {installPrompt && <button className="install-button" onClick={installApp}><ArrowDown size={14} /> Install</button>}
-            <button className="wa-icon" onClick={() => goTab('files')} title="Files"><Folder size={20} /></button>
+            <button className="wa-icon" onClick={() => { setToolTab('files'); goTab('tools'); }} title="Files"><Folder size={20} /></button>
             <button className="wa-icon" onClick={() => setShowMobileInspector(open => !open)} title="Live activity / inspector"><Activity size={20} /></button>
             <button className="wa-icon" onClick={() => { refreshStatus(); if (status?.apiKeyReady) loadModels(); loadTree(); loadConversations(); if (conversationId) loadContextUsage(conversationId); }} title="Refresh"><RefreshCw size={19} /></button>
           </div>
@@ -776,7 +838,7 @@ function App() {
               <div className="wa-setting"><div><strong>Notifications</strong><small>Persistent finish / fail + sandbox limit</small></div><button className="secondary-button" onClick={toggleNotifications}>{notificationsOn ? <BellRing size={15} /> : <Bell size={15} />} {notificationsOn ? 'On' : 'Off'}</button></div>
               <div className="wa-setting"><div><strong>Daytona</strong><small>{runnerState} · {sandboxLimit ? sandboxLimit.count + '/' + sandboxLimit.max + ' sandboxes' : 'sandboxes'}</small></div><button className="secondary-button" onClick={() => goTab('environments')}><Server size={15} /> Environments</button></div>
               <div className="wa-setting"><div><strong>FreeInference</strong><small>{status?.apiKeyReady ? 'API key configured' : 'API key missing'}</small></div><a className="secondary-button" href="https://doc.freeinference.org/quickstart" target="_blank" rel="noreferrer">Docs <ArrowUpRight size={14} /></a></div>
-              <div className="wa-setting"><div><strong>Files</strong><small>Current chat workspace</small></div><button className="secondary-button" onClick={() => goTab('files')}><Folder size={15} /> Open files</button></div>
+              <div className="wa-setting"><div><strong>Files</strong><small>Current chat workspace</small></div><button className="secondary-button" onClick={() => { setToolTab('files'); goTab('tools'); }}><Folder size={15} /> Open files</button></div>
               {contextUsage && <div className="wa-setting"><div><strong>Context — this chat</strong><small>{contextUsage.estimatedTokens.toLocaleString()} / {contextUsage.thresholdTokens.toLocaleString()} tokens ({contextUsage.percent}%){contextUsage.compacted ? ' · compacted' : ''}{contextUsage.cachedShare != null ? ' · ' + Math.round(contextUsage.cachedShare) + '% cached' : ''}</small></div></div>}
               {installPrompt && <div className="wa-setting"><div><strong>Install app</strong><small>Add AgentForge to home screen</small></div><button className="secondary-button" onClick={installApp}><ArrowDown size={15} /> Install</button></div>}
               {conversations.length > 0 && <div className="wa-setting"><div><strong>Delete all chats</strong><small>{conversations.length} chats + sandboxes. Active runs skipped.</small></div><button className="danger-button" onClick={deleteAllChats} disabled={deletingChat === 'all'}><Trash2 size={14} /> Delete chats</button></div>}
@@ -790,8 +852,18 @@ function App() {
               <ModelSelect label="Supervisor model" value={reviewerModel} onChange={setReviewerModel} models={availableModels} />
             </div>
           </section>
-        ) : view === 'files' ? (
-          <section className="files-layout">
+        ) : view === 'tools' ? (
+          <section className="tools-page">
+            <div className="tools-subtabs" role="tablist" aria-label="Tools sections">
+              {([['tools','Tools',Wrench],['files','Files',Folder],['terminal','Terminal',Terminal],['preview','Preview',Eye],['usage','Usage',BarChart3],['memory','Memory/Skills',Brain],['github','GitHub',Github],['secrets','Secrets',KeyRound],['mcps','MCPs',PlugZap]] as Array<[ToolTab,string,typeof Wrench]>).map(([key,label,Icon]) => (
+                <button key={key} role="tab" aria-selected={toolTab===key} className={toolTab===key?'active':''} onClick={() => { setToolTab(key); if (key==='files') loadTree(); if (key==='usage') { loadRuns().catch(()=>undefined); if (conversationId) loadContextUsage(conversationId); } }}>{<Icon size={15} />}{label}</button>
+              ))}
+            </div>
+            {toolTab === 'tools' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">AGENT TOOLS</div><h1>Tools</h1><p>Tools available to Agent and Persistent runs in the current sandbox.</p></div><button className="secondary-button" onClick={loadToolsPage}><RefreshCw size={15} /> Refresh</button></div>
+              <div className="tool-grid">{toolCatalog.map(tool => <article className="tool-card" key={tool.name}><div className="tool-card-head"><Terminal size={16} /><strong>{tool.name}</strong><span>enabled</span></div><p>{tool.description}</p><small>{tool.parameters.length ? tool.parameters.join(', ') : 'no parameters'}{tool.required.length ? ' · required: ' + tool.required.join(', ') : ''}</small></article>)}</div>
+              {!toolCatalog.length && <div className="empty-state"><Wrench size={25} /><h3>Loading tools…</h3></div>}
+            </div>}
+            {toolTab === 'files' && <section className="files-layout">
             <div className="files-sidebar">
               <div className="panel-heading"><div><span className="eyebrow">PROJECT</span><h2>Workspace files</h2></div><button className="icon-button" onClick={loadTree}><RefreshCw size={15} /></button></div>
               <div className="tree-root"><FolderOpen size={15} /> /workspace</div>
@@ -800,6 +872,64 @@ function App() {
             <div className="file-preview">
               {selectedFile ? <><div className="file-toolbar"><div><FileCode2 size={15} /><strong>{selectedFile}</strong></div><span>{fileLoading ? 'Loading…' : 'Read-only preview'}</span></div><pre>{fileContent}</pre></> : <div className="file-empty-state"><div className="empty-icon"><Code2 size={24} /></div><h3>Choose a file</h3><p>Select a file in the workspace tree to inspect its contents.</p></div>}
             </div>
+          </section>}
+            {toolTab === 'terminal' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">DAYTONA SANDBOX</div><h1>Terminal</h1><p>Run commands in the current chat sandbox.</p></div></div>
+              <form className="terminal-form" onSubmit={e=>{e.preventDefault();runTerminal();}}><span>$</span><input value={terminalCommand} onChange={e=>setTerminalCommand(e.target.value)} placeholder="pwd && ls -la" /><button className="primary-button" disabled={terminalRunning || !terminalCommand.trim()}>{terminalRunning?'Running…':'Run'}</button></form>
+              <div className="terminal-quick">{['pwd && ls -la','git status --short --branch','node --version && python3 --version','df -h && free -h'].map(cmd=><button key={cmd} className="secondary-button" onClick={()=>{setTerminalCommand(cmd);runTerminal(cmd);}}>{cmd}</button>)}</div>
+              <pre className="terminal-output">{terminalOutput || 'Select an Agent/Persistent chat, then run a command.'}</pre>
+            </div>}
+            {toolTab === 'preview' && <div className="tools-content preview-content"><div className="page-title-row"><div><div className="eyebrow">APP PREVIEW</div><h1>Preview</h1><p>Paste a public preview/tunnel URL from the sandbox.</p></div>{previewUrl && <a className="secondary-button" href={previewUrl} target="_blank" rel="noreferrer">Open <ArrowUpRight size={14} /></a>}</div>
+              <form className="terminal-form" onSubmit={e=>{e.preventDefault();localStorage.setItem('agentforge:previewUrl',previewUrl);}}><input value={previewUrl} onChange={e=>setPreviewUrl(e.target.value)} placeholder="https://your-preview-url" /><button className="primary-button">Load</button></form>
+              {previewUrl ? <iframe className="preview-frame" title="App preview" src={previewUrl} /> : <div className="empty-state"><Eye size={25} /><h3>No preview URL</h3><p>Start a dev server/tunnel in Terminal or ask the agent for a preview URL.</p></div>}
+            </div>}
+            {toolTab === 'usage' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">USAGE / CACHE / COST</div><h1>Usage</h1><p>Current chat context, tokens, cache and cost.</p></div><button className="secondary-button" onClick={()=>{loadRuns().catch(()=>undefined);if(conversationId)loadContextUsage(conversationId);}}><RefreshCw size={15} /> Refresh</button></div>
+              {contextUsage ? <><div className="environment-summary usage-summary">
+                <div><span>Context</span><strong>{contextUsage.estimatedTokens.toLocaleString()} / {contextUsage.thresholdTokens.toLocaleString()}</strong><small>{contextUsage.percent}% of compaction limit</small></div>
+                <div><span>Cached input</span><strong>{contextUsage.usage?.cachedShare ?? contextUsage.cachedShare ?? 0}%</strong><small>{(contextUsage.usage?.cachedTokens || 0).toLocaleString()} cached tokens</small></div>
+                <div><span>Cost — this chat</span><strong>${(contextUsage.usage?.costUsd || 0).toFixed(4)}</strong><small>{contextUsage.usage?.calls || 0} model calls</small></div>
+                <div><span>Input / output</span><strong>{(contextUsage.usage?.promptTokens || 0).toLocaleString()} / {(contextUsage.usage?.completionTokens || 0).toLocaleString()}</strong><small>tokens</small></div>
+              </div>
+              {contextUsage.usage && Object.keys(contextUsage.usage.byModel).length>0 && <div className="wa-settings-list">{Object.entries(contextUsage.usage.byModel).map(([model,bucket])=><div className="wa-setting" key={model}><div><strong>{model}</strong><small>{bucket.calls} calls · {bucket.promptTokens.toLocaleString()} in · {bucket.completionTokens.toLocaleString()} out · {bucket.cachedTokens.toLocaleString()} cached</small></div><strong>${bucket.costUsd.toFixed(4)}</strong></div>)}</div>}
+              </> : <div className="empty-state"><BarChart3 size={25} /><h3>No usage yet</h3><p>Select a chat/run to see usage.</p></div>}
+              <section className="activity-page">
+            <div className="page-title-row"><div><div className="eyebrow">OBSERVABILITY</div><h1>Activity</h1><p>Recent agent runs and tool execution history.</p></div><button className="secondary-button" onClick={loadRuns}><RefreshCw size={15} /> Refresh</button></div>
+            <div className="runs-table">
+              <div className="runs-head"><span>Run</span><span>Mode</span><span>Model</span><span>Status</span><span>Started</span></div>
+              {runs.map(run => <button key={run.id} className="run-row" onClick={() => { setCurrentRun(run); setConversationId(run.conversation_id); setMode(run.mode); setView('workspace'); loadedRunRef.current = null; }}><span><strong>{run.prompt.slice(0, 58) || 'Untitled run'}</strong><small>{run.id.slice(0, 8)}</small></span><span className="capitalize">{run.mode}</span><span className="mono">{run.executor_model}</span><span><StatusPill status={run.status} /></span><span>{fmtTime(run.created_at)}</span></button>)}
+              {!runs.length && <div className="empty-state"><Activity size={25} /><h3>No activity yet</h3><p>Your agent runs will appear here.</p></div>}
+            </div>
+          </section>
+            </div>}
+            {toolTab === 'memory' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">MEMORY / SKILLS</div><h1>Memory/Skills</h1><p>Saved on this device for reuse in prompts.</p></div></div>
+              <form className="memory-form" onSubmit={e=>{e.preventDefault();if(!memoryTitle.trim())return;saveMemoryItems([{id:Date.now().toString(),kind:memoryKind,title:memoryTitle.trim(),body:memoryBody.trim()},...memoryItems]);setMemoryTitle('');setMemoryBody('');}}>
+                <select value={memoryKind} onChange={e=>setMemoryKind(e.target.value)}><option>Memory</option><option>Skill</option></select>
+                <input value={memoryTitle} onChange={e=>setMemoryTitle(e.target.value)} placeholder="Title" />
+                <textarea value={memoryBody} onChange={e=>setMemoryBody(e.target.value)} placeholder="Fact, instruction or reusable workflow…" />
+                <button className="primary-button">Save</button>
+              </form>
+              <div className="tool-grid">{memoryItems.map(item=><article className="tool-card" key={item.id}><div className="tool-card-head"><Brain size={16} /><strong>{item.title}</strong><span>{item.kind}</span></div><p>{item.body}</p><div className="tool-card-actions"><button className="secondary-button" onClick={()=>{setPrompt((item.kind==='Skill'?'Use this skill:\n':'Remember:\n')+item.title+'\n'+item.body);setView('workspace');setMobilePane('chat');}}>Use in chat</button><button className="danger-button" onClick={()=>saveMemoryItems(memoryItems.filter(x=>x.id!==item.id))}><Trash2 size={14} /> Delete</button></div></article>)}</div>
+              {!memoryItems.length && <div className="empty-state"><Brain size={25} /><h3>No memory/skills yet</h3></div>}
+            </div>}
+            {toolTab === 'github' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">GITHUB / GIT</div><h1>GitHub</h1><p>Inspect the current sandbox repository.</p></div></div>
+              <div className="terminal-quick">{[['Status','git status --short --branch'],['Diff','git diff --stat && git diff'],['Log','git log -10 --oneline --decorate'],['Remotes','git remote -v'],['Branches','git branch -a']].map(([label,cmd])=><button key={label} className="secondary-button" onClick={()=>runTerminal(cmd)} disabled={terminalRunning}>{label}</button>)}</div>
+              <pre className="terminal-output">{terminalOutput || 'Run a Git check in the current chat sandbox.'}</pre>
+            </div>}
+            {toolTab === 'secrets' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">SECRETS</div><h1>Secrets</h1><p>Configured/missing only. Values are never shown; set them in Render envs.</p></div><button className="secondary-button" onClick={loadToolsPage}><RefreshCw size={15} /> Refresh</button></div>
+              <div className="wa-settings-list">{secretInfos.map(secret=><div className="wa-setting" key={secret.name}><div><strong>{secret.label}</strong><small>{secret.name}</small></div><span className={`status-pill ${secret.configured?'completed':'failed'}`}><i />{secret.configured?'configured':'missing'}</span></div>)}</div>
+            </div>}
+            {toolTab === 'mcps' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">MODEL CONTEXT PROTOCOL</div><h1>MCPs</h1><p>Connect HTTP MCP servers, enable/disable and test tools/list.</p></div><button className="secondary-button" onClick={loadToolsPage}><RefreshCw size={15} /> Refresh</button></div>
+              <form className="memory-form" onSubmit={e=>{e.preventDefault();addMcpServer();}}>
+                <input value={mcpName} onChange={e=>setMcpName(e.target.value)} placeholder="Server name" required />
+                <input value={mcpUrl} onChange={e=>setMcpUrl(e.target.value)} placeholder="https://example.com/mcp" required />
+                <textarea value={mcpHeaders} onChange={e=>setMcpHeaders(e.target.value)} placeholder='Headers JSON, e.g. {"Authorization":"Bearer …"}' />
+                <button className="primary-button" disabled={mcpBusy==='new'}>{mcpBusy==='new'?'Connecting…':'Connect MCP'}</button>
+              </form>
+              <div className="tool-grid">{mcpServers.map(server=><article className="tool-card" key={server.id}><div className="tool-card-head"><PlugZap size={16} /><strong>{server.name}</strong><span>{server.enabled?'enabled':'disabled'}</span></div><p>{server.url}</p><small>{server.last_status || 'not tested'}{server.headerNames.length?' · headers: '+server.headerNames.join(', '):''}</small>
+                {!!server.tools.length && <small>Tools: {server.tools.map(tool=>tool.name).join(', ')}</small>}
+                <div className="tool-card-actions"><button className="secondary-button" disabled={mcpBusy===server.id} onClick={()=>testMcpServer(server)}>Test</button><button className="secondary-button" disabled={mcpBusy===server.id} onClick={()=>updateMcpServer(server,{enabled:!server.enabled})}>{server.enabled?'Disable':'Enable'}</button><button className="danger-button" disabled={mcpBusy===server.id} onClick={()=>deleteMcpServer(server)}><Trash2 size={14} /> Delete</button></div>
+              </article>)}</div>
+              {!mcpServers.length && <div className="empty-state"><PlugZap size={25} /><h3>No MCP servers</h3><p>Add an HTTP MCP endpoint above.</p></div>}
+            </div>}
           </section>
         ) : view === 'environments' ? (
           <section className="activity-page environments-page">
@@ -812,15 +942,6 @@ function App() {
                 <div className="environment-card-footer"><span>{environment.createdAt ? 'Created ' + new Date(environment.createdAt).toLocaleString() : 'Creation time unavailable'}</span><button className="danger-button" onClick={() => deleteEnvironment(environment)} disabled={deletingEnvironment === environment.id || ['destroying', 'deleting'].includes(environment.state)}><Trash2 size={14} />{deletingEnvironment === environment.id || ['destroying', 'deleting'].includes(environment.state) ? 'Deleting…' : 'Delete sandbox'}</button></div>
               </article>)}
               {!environments.length && <div className="empty-state"><Server size={25} /><h3>No environments found</h3><p>Agent and Persistent conversations create Daytona environments when first used.</p></div>}
-            </div>
-          </section>
-        ) : view === 'activity' ? (
-          <section className="activity-page">
-            <div className="page-title-row"><div><div className="eyebrow">OBSERVABILITY</div><h1>Activity</h1><p>Recent agent runs and tool execution history.</p></div><button className="secondary-button" onClick={loadRuns}><RefreshCw size={15} /> Refresh</button></div>
-            <div className="runs-table">
-              <div className="runs-head"><span>Run</span><span>Mode</span><span>Model</span><span>Status</span><span>Started</span></div>
-              {runs.map(run => <button key={run.id} className="run-row" onClick={() => { setCurrentRun(run); setConversationId(run.conversation_id); setMode(run.mode); setView('workspace'); loadedRunRef.current = null; }}><span><strong>{run.prompt.slice(0, 58) || 'Untitled run'}</strong><small>{run.id.slice(0, 8)}</small></span><span className="capitalize">{run.mode}</span><span className="mono">{run.executor_model}</span><span><StatusPill status={run.status} /></span><span>{fmtTime(run.created_at)}</span></button>)}
-              {!runs.length && <div className="empty-state"><Activity size={25} /><h3>No activity yet</h3><p>Your agent runs will appear here.</p></div>}
             </div>
           </section>
         ) : (
@@ -937,7 +1058,7 @@ function App() {
       <nav className="wa-bottom-nav">
         <button className={view === 'workspace' ? 'active' : ''} onClick={() => goTab('workspace')}><span className="wa-nav-icon"><MessageSquare size={21} />{runningCount > 0 && <i className="wa-nav-badge">{runningCount}</i>}</span>Chats</button>
         <button className={view === 'environments' ? 'active' : ''} onClick={() => goTab('environments')}><span className="wa-nav-icon"><Server size={21} />{sandboxLimit && <i className="wa-nav-badge">{sandboxLimit.count}</i>}</span>Environments</button>
-        <button className={view === 'activity' ? 'active' : ''} onClick={() => goTab('activity')}><span className="wa-nav-icon"><CircleDot size={21} /></span>Updates</button>
+        <button className={view === 'tools' ? 'active' : ''} onClick={() => goTab('tools')}><span className="wa-nav-icon"><Wrench size={21} /></span>Tools</button>
         <button className={view === 'settings' ? 'active' : ''} onClick={() => goTab('settings')}><span className="wa-nav-icon"><Settings size={21} /></span>Settings</button>
       </nav>
     </div>
