@@ -127,7 +127,7 @@ function App() {
   const [authenticated, setAuthenticated] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
   const [models, setModels] = useState<Model[]>([]);
-  const [mode, setMode] = useState<Mode>('agent');
+  const [mode, setMode] = useState<Mode>('chat');
   const [view, setView] = useState<View>('workspace');
   const [conversationId, setConversationId] = useState<string | null>(() => localStorage.getItem('agentforge:conversation'));
   const [messages, setMessages] = useState<Message[]>([]);
@@ -619,6 +619,7 @@ function App() {
   };
 
   const newConversation = async () => {
+    setMode('chat');
     setPlanMode(false); setReasoningLevel('none'); localStorage.setItem('agentforge:reasoning', 'none');
     // Already on an empty chat: reuse it, don't create duplicates.
     if (conversationId && messages.length === 0 && !currentRun) { setView('workspace'); setMobilePane('chat'); return; }
@@ -627,7 +628,7 @@ function App() {
     localStorage.removeItem('agentforge:conversation'); localStorage.removeItem('agentforge:lastRun');
     try {
       const result = await jsonFetch<{ conversation: Conversation }>('/api/conversations', {
-        method: 'POST', body: JSON.stringify({ mode })
+        method: 'POST', body: JSON.stringify({ mode: 'chat' })
       });
       setConversationId(result.conversation.id);
       setConversations(old => [result.conversation, ...old.filter(item => item.id !== result.conversation.id)].slice(0, 50));

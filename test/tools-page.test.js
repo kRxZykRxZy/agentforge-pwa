@@ -32,3 +32,9 @@ test('Tools page replaces Updates with required sub-tabs', () => {
   assert.equal(app.includes('>Updates</button>'), false);
   for (const label of ['Tools','Files','Terminal','Preview','Usage','Memory/Skills','GitHub','Secrets','MCPs']) assert.ok(app.includes(`'${label}'`), label);
 });
+
+test('new chats default to Chat mode', () => {
+  const app = fs.readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(app.includes("useState<Mode>('chat')"));
+  assert.ok(app.includes("body: JSON.stringify({ mode: 'chat' })"));
+});
