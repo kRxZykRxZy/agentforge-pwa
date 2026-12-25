@@ -1,0 +1,142 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  getOrCreateConversationSandbox,
+  isSandboxNameConflict,
+  pickReusableSandbox,
+  sandboxBaseName
+} from '../server/daytona-sandbox.js';
+
+const CONVERSATION = '135ef981-5463-457c-a67e-114e52a2556f';
+const BASE = sandboxBaseName(CONVERSATION);
+const noSleep = async () => {};
+const params = (name) => ({ name });
+
+function mockDaytona({ existing = [], createImpl } = {}) {
+  const calls = { list: [], create: [] };
+  let sandboxes = [...existing];
+  return {
+    calls,
+    setSandboxes(next) { sandboxes = [...next]; },
+    list(query) {
+      calls.list.push(query);
+      const items = sandboxes.filter((sandbox) => {
+        if (query?.name) return sandbox.name === query.name;
+        if (query?.labels) {
+          return Object.entries(query.labels).every(([key, value]) => sandbox.labels?.[key] === value);
+        }
+        return true;
+      });
+      return (async function* () { yield* items; })();
+    },
+    async create(createParams, options) {
+      calls.create.push({ params: createParams, options });
+      if (createImpl) return createImpl(createParams, sandboxes, this);
+      const sandbox = { id: `id-${createParams.name}`, name: createParams.name, state: 'started' };
+      sandboxes.push(sandbox);
+      return sandbox;
+    }
+  };
+}
+
+const conflict = () => Object.assign(
+  new Error(`Sandbox with name ${BASE} already exists in persistent or agent`),
+  { statusCode: 409 }
+);
+
+test('classifies sandbox name conflicts', () => {
+  assert.equal(isSandboxNameConflict(conflict()), true);
+  assert.equal(isSandboxNameConflict({ name: 'DaytonaConflictError' }), true);
+  assert.equal(isSandboxNameConflict(new Error('Sandbox with name x already exists')), true);
+  assert.equal(isSandboxNameConflict(Object.assign(new Error('nope'), { statusCode: 500 })), false);
+});
+
+test('reuses existing sandbox by name instead of creating (agent + persistent path)', async () => {
+  const existing = { id: 'sb-1', name: BASE, state: 'stopped', labels: { app: 'agentforge', conversation: CONVERSATION } };
+  const daytona = mockDaytona({ existing: [existing] });
+  const result = await getOrCreateConversationSandbox(daytona, CONVERSATION, params, { sleep: noSleep });
+  assert.equal(result.reused, true);
+  assert.equal(result.sandbox.id, 'sb-1');
+  assert.equal(daytona.calls.create.length, 0);
+});
+
+test('reuses suffixed replacement found by labels', async () => {
+  const existing = { id: 'sb-2', name: `${BASE}-a1b2c3`, state: 'started', labels: { app: 'agentforge', conversation: CONVERSATION } };
+  const daytona = mockDaytona({ existing: [existing] });
+  const result = await getOrCreateConversationSandbox(daytona, CONVERSATION, params, { sleep: noSleep });
+  assert.equal(result.reused, true);
+  assert.equal(result.sandbox.id, 'sb-2');
+});
+
+test('never reuses a sandbox labelled for another conversation', async () => {
+  const other = { id: 'sb-3', name: BASE, state: 'started', labels: { app: 'agentforge', conversation: 'someone-else' } };
+  assert.equal(pickReusableSandbox([other], CONVERSATION), null);
+  const daytona = mockDaytona({ existing: [other] });
+  const result = await getOrCreateConversationSandbox(daytona, CONVERSATION, params, {
+    sleep: noSleep, suffix: () => 'ffffff'
+  });
+  assert.equal(result.reused, false);
+  assert.equal(result.name, `${BASE}-ffffff`);
+});
+
+test('create conflict then lookup reuses the sandbox that already exists', async () => {
+  const existing = { id: 'sb-4', name: BASE, state: 'started', labels: { app: 'agentforge', conversation: CONVERSATION } };
+  let listed = 0;
+  const daytona = mockDaytona({
+    existing: [],
+    createImpl: () => { daytona.setSandboxes([existing]); throw conflict(); }
+  });
+  const originalList = daytona.list.bind(daytona);
+  daytona.list = (query) => { listed += 1; return originalList(query); };
+  const result = await getOrCreateConversationSandbox(daytona, CONVERSATION, params, { sleep: noSleep });
+  assert.equal(result.reused, true);
+  assert.equal(result.sandbox.id, 'sb-4');
+  assert.equal(daytona.calls.create.length, 1);
+  assert.ok(listed > 2);
+});
+
+test('unusable existing sandbox gets a unique suffixed replacement', async () => {
+  const dead = { id: 'sb-5', name: BASE, state: 'error', labels: { app: 'agentforge', conversation: CONVERSATION } };
+  const daytona = mockDaytona({ existing: [dead] });
+  const result = await getOrCreateConversationSandbox(daytona, CONVERSATION, params, {
+    sleep: noSleep, suffix: () => 'abc123'
+  });
+  assert.equal(result.reused, false);
+  assert.equal(result.name, `${BASE}-abc123`);
+  assert.equal(daytona.calls.create[0].params.name, `${BASE}-abc123`);
+});
+
+test('conflict with no findable sandbox retries with unique suffix', async () => {
+  const daytona = mockDaytona({
+    existing: [],
+    createImpl: (createParams) => {
+      if (createParams.name === BASE) throw conflict();
+      return { id: 'sb-6', name: createParams.name, state: 'started' };
+    }
+  });
+  const result = await getOrCreateConversationSandbox(daytona, CONVERSATION, params, {
+    sleep: noSleep, suffix: () => '123abc'
+  });
+  assert.equal(result.reused, false);
+  assert.equal(result.name, `${BASE}-123abc`);
+  assert.equal(daytona.calls.create.length, 2);
+});
+
+test('non-conflict create errors propagate without suffix retry', async () => {
+  const daytona = mockDaytona({
+    existing: [],
+    createImpl: () => { throw Object.assign(new Error('quota'), { statusCode: 403 }); }
+  });
+  await assert.rejects(
+    getOrCreateConversationSandbox(daytona, CONVERSATION, params, { sleep: noSleep }),
+    /quota/
+  );
+  assert.equal(daytona.calls.create.length, 1);
+});
+
+test('creates with the base name when nothing exists', async () => {
+  const daytona = mockDaytona();
+  const result = await getOrCreateConversationSandbox(daytona, CONVERSATION, params, { sleep: noSleep });
+  assert.equal(result.reused, false);
+  assert.equal(result.name, BASE);
+});

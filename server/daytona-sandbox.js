@@ -1,0 +1,139 @@
+import { randomBytes } from 'node:crypto';
+import { daytonaErrorStatus } from './daytona-auth.js';
+
+// Sandbox naming / reuse for Agent and Persistent conversations.
+//
+// A conversation's sandbox is named `agentforge-<conversationId>`. The ID
+// is only stored in the local DB after creation succeeds, so if creation
+// (or a later setup step, or a Supabase snapshot restore) loses that link,
+// the next attempt used to die with:
+//   Sandbox with name agentforge-<uuid> already exists ...
+// Instead: look the sandbox up by name/labels first and reuse it; if a
+// create still races into a name conflict, look again and reuse; only if
+// the existing sandbox is unusable (destroyed/error/…) or cannot be found
+// do we create a replacement under a unique suffixed name.
+
+const UNUSABLE_STATES = new Set([
+  'destroyed', 'destroying', 'deleting', 'deleted',
+  'error', 'build_failed', 'failed'
+]);
+
+export function sandboxBaseName(conversationId) {
+  return `agentforge-${conversationId}`;
+}
+
+export function isSandboxNameConflict(error) {
+  if (daytonaErrorStatus(error) === 409) return true;
+  if (error?.name === 'DaytonaConflictError') return true;
+  const message = String(error?.message || '');
+  return /already exists/i.test(message) && /sandbox|name/i.test(message);
+}
+
+export function isUsableSandboxState(state) {
+  return !UNUSABLE_STATES.has(String(state || '').toLowerCase());
+}
+
+// Does this sandbox belong to the conversation? Exact base name, a
+// suffixed replacement name, or matching labels. A sandbox whose labels
+// name a different conversation is never reused.
+export function sandboxBelongsToConversation(sandbox, conversationId) {
+  if (!sandbox) return false;
+  const labelConversation = sandbox.labels?.conversation;
+  if (labelConversation && String(labelConversation) !== String(conversationId)) return false;
+  const base = sandboxBaseName(conversationId);
+  const name = String(sandbox.name || '');
+  if (name === base || name.startsWith(`${base}-`)) return true;
+  return Boolean(labelConversation) && sandbox.labels?.app === 'agentforge';
+}
+
+function sandboxRank(sandbox) {
+  // Prefer an already-started sandbox, then the most recently created.
+  const started = String(sandbox.state || '').toLowerCase() === 'started' ? 1 : 0;
+  const created = Date.parse(sandbox.createdAt || sandbox.created_at || '') || 0;
+  return [started, created];
+}
+
+export function pickReusableSandbox(sandboxes, conversationId) {
+  const usable = (sandboxes || []).filter((sandbox) =>
+    sandboxBelongsToConversation(sandbox, conversationId) && isUsableSandboxState(sandbox.state));
+  usable.sort((a, b) => {
+    const [aStarted, aCreated] = sandboxRank(a);
+    const [bStarted, bCreated] = sandboxRank(b);
+    return bStarted - aStarted || bCreated - aCreated;
+  });
+  return usable[0] || null;
+}
+
+async function listConversationSandboxes(daytona, conversationId) {
+  const base = sandboxBaseName(conversationId);
+  const found = new Map();
+  const queries = [
+    { name: base },
+    { labels: { app: 'agentforge', conversation: String(conversationId) } }
+  ];
+  for (const query of queries) {
+    try {
+      for await (const sandbox of daytona.list(query)) {
+        if (sandbox?.id) found.set(sandbox.id, sandbox);
+      }
+    } catch {
+      // A failed lookup must not block creation; the create-conflict path
+      // below retries the lookup before falling back to a suffixed name.
+    }
+  }
+  // Unfiltered: a same-name sandbox that must not be reused (other
+  // conversation's labels, unusable state) still makes that name taken.
+  return [...found.values()];
+}
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const defaultSuffix = () => randomBytes(3).toString('hex');
+
+/**
+ * Return the conversation's existing sandbox, or create one.
+ * `createParams(name)` builds the Daytona create payload for a given name.
+ * Resolves to { sandbox, reused, name }.
+ */
+export async function getOrCreateConversationSandbox(daytona, conversationId, createParams, {
+  sleep = defaultSleep,
+  suffix = defaultSuffix,
+  lookupAttempts = 3,
+  maxCreateAttempts = 4
+} = {}) {
+  const base = sandboxBaseName(conversationId);
+
+  const existing = await listConversationSandboxes(daytona, conversationId);
+  const reusable = pickReusableSandbox(existing, conversationId);
+  if (reusable) return { sandbox: reusable, reused: true, name: reusable.name || base };
+
+  // Names already taken by unusable sandboxes cannot be created again.
+  const takenNames = new Set(existing
+    .map((sandbox) => String(sandbox.name || ''))
+    .filter((name) => name === base || name.startsWith(`${base}-`)));
+  let lastConflict = null;
+
+  for (let attempt = 0; attempt < maxCreateAttempts; attempt += 1) {
+    const name = attempt === 0 && !takenNames.has(base)
+      ? base
+      : `${base}-${suffix()}`;
+    if (takenNames.has(name)) continue;
+    try {
+      const sandbox = await daytona.create(createParams(name), { timeout: 600 });
+      return { sandbox, reused: false, name };
+    } catch (error) {
+      if (!isSandboxNameConflict(error)) throw error;
+      lastConflict = error;
+      takenNames.add(name);
+      // Someone (an earlier attempt, a concurrent run, a restored DB)
+      // already created it. Find and reuse it; listing can lag creation,
+      // so retry the lookup a few times before using a suffixed name.
+      for (let lookup = 0; lookup < lookupAttempts; lookup += 1) {
+        const found = pickReusableSandbox(
+          await listConversationSandboxes(daytona, conversationId), conversationId);
+        if (found) return { sandbox: found, reused: true, name: found.name || name };
+        if (lookup < lookupAttempts - 1) await sleep(1000 * (lookup + 1));
+      }
+    }
+  }
+  throw lastConflict || new Error(`Could not create a Daytona sandbox for conversation ${conversationId}.`);
+}

@@ -2,6 +2,7 @@ import { Daytona } from '@daytona/sdk';
 import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
 import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
+import { getOrCreateConversationSandbox, isUsableSandboxState } from './daytona-sandbox.js';
 
 // Daytona v0 (daytona.io / app.daytona.io) — NOT the v2 platform at
 // daytona.com. The configured DAYTONA_API_KEY is a daytona.io organization
@@ -169,13 +170,28 @@ export async function getConversationEnvironment(conversationId) {
       }
     }
 
+    if (sandbox && !isUsableSandboxState(sandbox.state)) {
+      // Stored/cached sandbox is destroyed or in an error state; drop the
+      // reference so a replacement is created below.
+      console.warn('[Daytona] stored sandbox is unusable; creating a replacement', { state: sandbox.state });
+      contexts.delete(conversationId);
+      setConversationSandbox(conversationId, null, null);
+      row.daytona_sandbox_id = null;
+      row.daytona_session_id = null;
+      sandbox = null;
+    }
+
     if (!sandbox) {
       stage = 'create_sandbox';
+      // Reuse an existing agentforge-<conversationId> sandbox when the DB
+      // link was lost (failed setup, snapshot restore, concurrent create)
+      // instead of failing with "Sandbox with name ... already exists".
+      // This path is shared by Agent and Persistent modes.
       // v0 create from a public image; Daytona builds a snapshot from it.
       // autoStop/autoArchive/autoDelete disabled so the workspace persists
       // across turns until explicitly deleted.
-      sandbox = await daytona.create({
-        name: `agentforge-${conversationId}`,
+      const result = await getOrCreateConversationSandbox(daytona, conversationId, (name) => ({
+        name,
         image: IMAGE_REF,
         language: 'typescript',
         resources: SANDBOX_RESOURCES,
@@ -183,7 +199,16 @@ export async function getConversationEnvironment(conversationId) {
         autoStopInterval: 0,
         autoArchiveInterval: 0,
         autoDeleteInterval: -1
-      }, { timeout: 600 });
+      }));
+      sandbox = result.sandbox;
+      if (result.reused) {
+        console.warn('[Daytona] reusing existing sandbox for conversation', { name: result.name, mode: row.mode });
+      }
+      // Persist the link immediately: if start/tool setup fails after
+      // this point, the next attempt must find this sandbox by ID rather
+      // than trying to create the same name again.
+      setConversationSandbox(conversationId, sandbox.id, row.daytona_session_id || null);
+      row.daytona_sandbox_id = sandbox.id;
     }
 
     stage = 'start_sandbox';
@@ -194,7 +219,7 @@ export async function getConversationEnvironment(conversationId) {
     stage = 'connect_shell_session';
     // v0 sessions are addressed by a caller-chosen ID and keep shell state
     // (cwd/env) between executeSessionCommand calls.
-    let session = cached?.session || null;
+    let session = cached?.sandbox?.id === sandbox.id ? cached.session : null;
     const wantedSessionId = /^[A-Za-z0-9_-]{1,64}$/.test(row.daytona_session_id || '')
       ? row.daytona_session_id : SESSION_ID;
     if (!session) {
