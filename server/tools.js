@@ -102,6 +102,19 @@ export const TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
+      name: 'update_todo',
+      description: 'Update the visible todo/progress checklist for this run. Call it at the start with your planned steps, then again whenever a step starts or finishes. Keep exactly one step in_progress.',
+      parameters: obj({
+        todos: { type: 'array', items: { type: 'object', properties: {
+          title: { type: 'string' },
+          status: { type: 'string', enum: ['pending', 'in_progress', 'done'] }
+        }, required: ['title', 'status'] } }
+      }, ['todos'])
+    }
+  },
+  {
+    type: 'function',
+    function: {
       name: 'spawn_subagent',
       description: 'Delegate a focused independent task to a subagent. It shares this conversation\'s Daytona sandbox, files, shell and Git workspace. Subagents cannot create further subagents. Use for parallelisable research, review or implementation subtasks; maximum 3 subagents per run.',
       parameters: obj({

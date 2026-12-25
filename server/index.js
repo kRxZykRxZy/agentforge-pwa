@@ -15,7 +15,8 @@ import {
 } from './db.js';
 import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults, freeInferenceQueueStats } from './agent.js';
 import { compactionThresholdTokens } from './context.js';
-import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment, checkDaytonaAuth } from './daytona.js';
+import { aggregateUsage } from './features.js';
+import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment, checkDaytonaAuth, getSandboxResources, startIdleAutoPause } from './daytona.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -143,7 +144,13 @@ app.get('/api/conversations/:id/context', (req, res) => {
     ORDER BY e.id DESC LIMIT 1`).get(req.params.id);
   let lastUsage = null;
   try { lastUsage = usageRow ? JSON.parse(usageRow.data_json) : null; } catch { lastUsage = null; }
+  const usageEvents = db.prepare(`SELECT e.data_json FROM events e
+    JOIN runs r ON r.id = e.run_id
+    WHERE r.conversation_id = ? AND e.type = 'model_usage'
+    ORDER BY e.id DESC LIMIT 5000`).all(req.params.id)
+    .map((item) => { try { return JSON.parse(item.data_json); } catch { return {}; } });
   res.json({
+    usage: aggregateUsage(usageEvents),
     conversationId: conversation.id,
     estimatedTokens,
     thresholdTokens,
@@ -153,6 +160,13 @@ app.get('/api/conversations/:id/context', (req, res) => {
     lastPromptTokens: lastUsage?.prompt_tokens ?? null,
     cachedShare: lastUsage?.cached_share ?? null
   });
+});
+
+app.get('/api/conversations/:id/resources', async (req, res) => {
+  const exists = db.prepare('SELECT id FROM conversations WHERE id = ?').get(req.params.id);
+  if (!exists) return res.status(404).json({ error: 'Conversation not found.' });
+  try { res.json(await getSandboxResources(String(req.params.id))); }
+  catch (error) { res.status(502).json({ error: error instanceof Error ? error.message : 'Could not read sandbox resources.' }); }
 });
 
 async function deleteConversation(id) {
@@ -278,13 +292,17 @@ app.post('/api/runs', (req, res) => {
   if (!executorModel || executorModel.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(executorModel)) return res.status(400).json({ error: 'Invalid model ID.' });
   if (!reviewerModel || reviewerModel.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(reviewerModel)) return res.status(400).json({ error: 'Invalid reviewer model ID.' });
 
+  const reasoningLevel = ['low', 'medium', 'high'].includes(req.body?.reasoningLevel)
+    ? req.body.reasoningLevel : null;
   const run = createRun({
     conversationId: conversation.id,
     mode,
     prompt,
     executorModel,
     reviewerModel: mode === 'persistent' ? reviewerModel : null,
-    durationHours
+    durationHours,
+    reasoningLevel,
+    planMode: Boolean(req.body?.planMode) && mode !== 'chat'
   });
   appendMessage({ conversationId: conversation.id, runId: run.id, role: 'user', content: prompt });
   emitEvent(run.id, 'queued', { mode, model: executorModel, reviewer_model: mode === 'persistent' ? reviewerModel : null });
@@ -403,4 +421,5 @@ server.listen(port, '0.0.0.0', () => {
   if (!appPassword) console.warn('APP_PASSWORD is empty: authentication is disabled. Set it before exposing this service publicly.');
   if (!process.env.FREEINFERENCE_API_KEY) console.warn('FREEINFERENCE_API_KEY is not set. Add it to the backend environment.');
   restartPersistentRuns(getActivePersistentRuns);
+  startIdleAutoPause();
 });

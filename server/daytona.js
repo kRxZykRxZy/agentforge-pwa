@@ -586,3 +586,53 @@ export async function deleteManagedEnvironment(sandboxId) {
   return { deleted: true, sandboxId };
   } catch (error) { throw friendlyDaytonaError(error, 'delete_environment'); }
 }
+
+import { parseSandboxResources } from './features.js';
+
+export async function getSandboxResources(conversationId) {
+  const row = db.prepare('SELECT daytona_sandbox_id FROM conversations WHERE id = ?').get(conversationId);
+  if (!row?.daytona_sandbox_id) return { state: 'none', resources: null };
+  const cached = contexts.get(conversationId);
+  const sandbox = cached?.sandbox?.id === row.daytona_sandbox_id
+    ? cached.sandbox : await getClient().get(row.daytona_sandbox_id);
+  await withDeadline(Promise.resolve().then(() => sandbox.refreshData?.()), 20000, 'Refreshing sandbox state')
+    .catch(() => undefined);
+  if (sandbox.state !== 'started') return { state: sandbox.state || 'unknown', resources: null };
+  const command = [
+    'echo "LOAD=$(cut -d" " -f1 /proc/loadavg)"',
+    'echo "CORES=$(nproc)"',
+    'echo "MEM=$(free -m | awk \'/^Mem:/ {print $3" "$2}\')"',
+    'echo "DISK=$(df -Pk /workspace 2>/dev/null | awk \'NR==2 {print $3" "$2}\')"'
+  ].join('; ');
+  const result = await withDeadline(
+    sandbox.process.executeCommand(command, '/', undefined, 20), 30000, 'Reading sandbox resources');
+  return { state: sandbox.state, resources: parseSandboxResources(result.result || result.stdout || '') };
+}
+
+// Idle auto-pause: periodically pause sandboxes whose conversation has
+// no active run and has been idle past the threshold. Runs already pause
+// on finish; this catches environments opened for file browsing etc.
+let idleTimer = null;
+export function startIdleAutoPause() {
+  if (idleTimer) return idleTimer;
+  const minutes = Number(process.env.SANDBOX_IDLE_PAUSE_MINUTES ?? 10);
+  if (!Number.isFinite(minutes) || minutes <= 0) return null;
+  const sweep = async () => {
+    try {
+      const cutoff = new Date(Date.now() - minutes * 60000).toISOString();
+      const rows = db.prepare(`SELECT c.id FROM conversations c
+        WHERE c.daytona_sandbox_id IS NOT NULL AND c.updated_at < ?
+        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id = c.id
+          AND r.status IN ('running', 'queued', 'paused', 'awaiting_approval'))`).all(cutoff);
+      for (const row of rows) {
+        const state = await pauseConversationSandbox(row.id).catch(() => null);
+        if (state?.paused) console.warn('[Daytona] idle sandbox auto-paused', { conversationId: row.id, idleMinutes: minutes });
+      }
+    } catch (error) {
+      console.warn('[Daytona] idle auto-pause sweep failed:', error?.message || error);
+    }
+  };
+  idleTimer = setInterval(sweep, 5 * 60000);
+  idleTimer.unref?.();
+  return idleTimer;
+}

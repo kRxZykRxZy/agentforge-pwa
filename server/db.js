@@ -91,6 +91,11 @@ CREATE TABLE IF NOT EXISTS context_compactions (
 );
 `);
 
+const runColumns = new Set(db.prepare('PRAGMA table_info(runs)').all().map((column) => column.name));
+for (const [name, type] of [['reasoning_level', 'TEXT'], ['plan_mode', 'INTEGER DEFAULT 0'],
+  ['plan_text', 'TEXT'], ['plan_approved', 'INTEGER DEFAULT 0'], ['todo_json', 'TEXT']]) {
+  if (!runColumns.has(name)) db.exec(`ALTER TABLE runs ADD COLUMN ${name} ${type}`);
+}
 const conversationColumns = new Set(db.prepare('PRAGMA table_info(conversations)').all().map((column) => column.name));
 if (!conversationColumns.has('daytona_sandbox_id')) db.exec('ALTER TABLE conversations ADD COLUMN daytona_sandbox_id TEXT');
 if (!conversationColumns.has('daytona_session_id')) db.exec('ALTER TABLE conversations ADD COLUMN daytona_session_id TEXT');
@@ -156,13 +161,13 @@ export function setContextCompaction(conversationId, summary, throughSeq) {
     .run(conversationId, summary, throughSeq, now());
 }
 
-export function createRun({ conversationId, mode, prompt, executorModel, reviewerModel = null, durationHours = null }) {
+export function createRun({ conversationId, mode, prompt, executorModel, reviewerModel = null, durationHours = null, reasoningLevel = null, planMode = false }) {
   const id = createId();
   const timestamp = now();
   const expiresAt = durationHours ? new Date(Date.now() + durationHours * 60 * 60 * 1000).toISOString() : null;
   db.prepare(`INSERT INTO runs (id, conversation_id, mode, status, prompt, executor_model, reviewer_model,
-    duration_hours, created_at, updated_at, expires_at) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)`)
-    .run(id, conversationId, mode, prompt, executorModel, reviewerModel, durationHours, timestamp, timestamp, expiresAt);
+    duration_hours, created_at, updated_at, expires_at, reasoning_level, plan_mode) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(id, conversationId, mode, prompt, executorModel, reviewerModel, durationHours, timestamp, timestamp, expiresAt, reasoningLevel, planMode ? 1 : 0);
   return db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
 }
 
@@ -176,7 +181,7 @@ export function getRun(id) {
 }
 
 export function updateRun(id, fields) {
-  const allowed = ['status', 'started_at', 'updated_at', 'ended_at', 'iteration', 'error'];
+  const allowed = ['status', 'started_at', 'updated_at', 'ended_at', 'iteration', 'error', 'plan_text', 'plan_approved', 'todo_json', 'reasoning_level'];
   const entries = Object.entries(fields).filter(([key]) => allowed.includes(key));
   if (!entries.length) return getRun(id);
   const assignments = entries.map(([key]) => `${key} = ?`).join(', ');

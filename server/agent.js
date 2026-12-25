@@ -11,6 +11,7 @@ import { TOOL_DEFINITIONS, executeTool } from './tools.js';
 import { randomUUID } from 'node:crypto';
 import { getConversationEnvironment, pauseConversationSandbox, terminateConversationCommands } from './daytona.js';
 import { enqueueFreeInference, freeInferenceQueueStats } from './freeinference-queue.js';
+import { parsePlanSteps, normaliseTodos } from './features.js';
 
 export { freeInferenceQueueStats };
 
@@ -50,14 +51,14 @@ WORKSPACE
 - The backend resumes the same sandbox when a new question arrives, and pauses it after a run finishes. Chat mode has no sandbox.
 - You have Bash, Node.js, npm, Git, Python 3 and common Unix tools through shell_exec.
 - You can inspect, create, edit, build, test and run files. Use the dedicated file and Git tools when convenient.
-- NEVER run a server, tunnel, watcher or REPL in the foreground in shell_exec: it blocks the single shared shell session and every later command times out. Start long-running processes in the background instead, e.g. `nohup npm start > /tmp/app.log 2>&1 & echo $!`, then poll the log/port with separate short commands.
+- NEVER run a server, tunnel, watcher or REPL in the foreground in shell_exec: it blocks the single shared shell session and every later command times out. Start long-running processes in the background instead, e.g. nohup npm start > /tmp/app.log 2>&1 & echo $!, then poll the log/port with separate short commands.
 - You may delegate focused tasks with spawn_subagent. Subagents share this exact sandbox and workspace; they cannot create nested subagents.
 - Use search_web for external web research and current facts; cite result URLs in your final response. Use http_get when you need to inspect a specific URL.
 - The sandbox is isolated from the user's host machine. Do not claim to have accessed the host.
 
 WORKING RULES
 - First inspect the existing workspace before changing anything. Preserve existing user work.
-- Plan substantial tasks, then make concrete changes and run relevant checks.
+- Plan substantial tasks, then make concrete changes and run relevant checks. Use update_todo at the start with your steps and update it as each step starts/finishes.
 - Use tools to verify results. Do not claim tests passed unless you ran them and saw a successful exit code.
 - Explain failures accurately and continue fixing them when feasible.
 - Prefer complete, maintainable implementations over placeholders. Add or update documentation when useful.
@@ -90,7 +91,7 @@ function safeJson(value, max = 18000) {
   return text.length > max ? `${text.slice(0, max)}\n...[output truncated]` : text;
 }
 
-async function streamCompletionQueued({ model, messages, tools, responseFormat, signal, onToken }) {
+async function streamCompletionQueued({ model, messages, tools, responseFormat, signal, onToken, reasoningLevel }) {
   const client = getClient();
   // Fixed parameter/key order and canonical messages/tools every request:
   // the prompt prefix (system + tools + history) must be byte-identical
@@ -102,6 +103,7 @@ async function streamCompletionQueued({ model, messages, tools, responseFormat, 
     params.parallel_tool_calls = true;
   }
   if (responseFormat) params.response_format = responseFormat;
+  if (['low', 'medium', 'high'].includes(reasoningLevel)) params.reasoning_effort = reasoningLevel;
   params.max_tokens = 4096;
   params.stream = true;
   params.stream_options = { include_usage: true };
@@ -138,7 +140,8 @@ async function streamCompletionQueued({ model, messages, tools, responseFormat, 
       completion_tokens: usage.completion_tokens ?? null,
       cached_tokens: cachedTokens,
       cached_share: usage.prompt_tokens && cachedTokens !== null
-        ? Math.round((cachedTokens / usage.prompt_tokens) * 1000) / 10 : null
+        ? Math.round((cachedTokens / usage.prompt_tokens) * 1000) / 10 : null,
+      cost_usd: usage.cost_usd ?? usage.cost ?? null
     } : null
   };
 }
@@ -225,7 +228,7 @@ async function waitWhilePaused(runId, signal) {
 }
 
 const subagentSystemPrompt = `You are a focused AgentForge subagent. Complete only the task assigned by the parent agent. You share the parent's persistent Daytona sandbox, /workspace filesystem, shell session and Git state. Inspect existing files before editing and avoid overwriting unrelated work. Use tools to make and verify concrete progress. You cannot create or delegate to other agents. Return a concise summary with files changed, checks run and any remaining issues.`;
-const subagentTools = TOOL_DEFINITIONS.filter((tool) => tool.function?.name !== 'spawn_subagent');
+const subagentTools = TOOL_DEFINITIONS.filter((tool) => !['spawn_subagent', 'update_todo'].includes(tool.function?.name));
 
 async function runSubagent(run, task, model, signal, environment, parentToolCallId) {
   const subagentId = randomUUID();
@@ -243,6 +246,7 @@ async function runSubagent(run, task, model, signal, environment, parentToolCall
       const result = await streamCompletion({
         model,
         messages,
+        reasoningLevel: run.reasoning_level,
         tools: subagentTools,
         signal,
         onToken: (token) => emitEvent(run.id, 'subagent_token', { subagent_id: subagentId, token, model })
@@ -300,10 +304,6 @@ async function executeAgentTurn(run, signal, cycle = 1) {
   const environment = await getConversationEnvironment(run.conversation_id);
   let toolCallCount = 0;
   let subagentCount = subagentCounts.get(run.id) || 0;
-  // Load context once per turn, then append assistant/tool messages in
-  // memory exactly as sent. Reloading from the DB each step (with a
-  // sliding window) re-ordered/truncated history and broke the cached
-  // prefix; append-only keeps the previous prompt a strict prefix.
   const messages = loadConversationMessages(run.conversation_id, agentSystemPrompt, TOOL_DEFINITIONS);
   for (let step = 0; step < maxToolCalls; step += 1) {
     if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return;
@@ -312,11 +312,11 @@ async function executeAgentTurn(run, signal, cycle = 1) {
     const result = await streamCompletion({
       model,
       messages,
+      reasoningLevel: run.reasoning_level,
       tools: TOOL_DEFINITIONS,
       signal,
       onToken: (token) => emitEvent(run.id, 'token', { token, model, cycle, segment: `${cycle}:${step + 1}` })
     });
-
     if (result.usage) emitEvent(run.id, 'model_usage', { model, cycle, step: step + 1, ...result.usage });
     appendMessage({
       conversationId: run.conversation_id,
@@ -330,39 +330,33 @@ async function executeAgentTurn(run, signal, cycle = 1) {
       content: result.content,
       ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {})
     }));
-
     if (!result.toolCalls.length) {
       emitEvent(run.id, 'assistant_message', { content: result.content, model, cycle, segment: `${cycle}:${step + 1}` });
       return;
     }
 
-    for (const call of result.toolCalls) {
-      if (toolCallCount >= maxToolCalls) {
-        emitEvent(run.id, 'limit', { message: `Reached the per-turn limit of ${maxToolCalls} tool calls. Ask a follow-up to continue.` });
-        return;
-      }
-      toolCallCount += 1;
-      if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return;
-      if (!(await waitWhilePaused(run.id, signal))) return;
+      // Subagents in one step run in parallel (panel shows them side by
+    // side); FreeInference model calls still serialize through the
+    // 1-concurrent queue and shell commands through the session queue.
+    const executeCall = async (call) => {
       const toolName = call.function?.name || 'unknown';
       let args;
-      try {
-        args = JSON.parse(call.function?.arguments || '{}');
-      } catch {
-        args = null;
-      }
+      try { args = JSON.parse(call.function?.arguments || '{}'); } catch { args = null; }
       emitEvent(run.id, 'tool_start', {
-        id: call.id,
-        name: toolName,
-        arguments: args ?? call.function?.arguments ?? '',
-        model,
-        cycle
+        id: call.id, name: toolName,
+        arguments: args ?? call.function?.arguments ?? '', model, cycle
       });
       const started = Date.now();
       let output;
       try {
         if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Tool arguments were not a valid JSON object.');
-        if (toolName === 'spawn_subagent') {
+        if (toolName === 'update_todo') {
+          const todos = normaliseTodos(args.todos);
+          if (!todos) throw new Error('update_todo needs a non-empty todos array.');
+          updateRun(run.id, { todo_json: JSON.stringify(todos), updated_at: new Date().toISOString() });
+          emitEvent(run.id, 'todo_update', { todos });
+          output = { ok: true, todos };
+        } else if (toolName === 'spawn_subagent') {
           if (subagentCount >= maxSubagents) throw new Error(`A run can create at most ${maxSubagents} subagents.`);
           const task = String(args.task || '').trim();
           if (!task || task.length > 12000) throw new Error('Subagent task must be between 1 and 12,000 characters.');
@@ -378,6 +372,29 @@ async function executeAgentTurn(run, signal, cycle = 1) {
         output = { error: error instanceof Error ? error.message : 'Tool execution failed.' };
       }
       const outputText = safeJson(output);
+      emitEvent(run.id, 'tool_end', {
+        id: call.id, name: toolName, duration_ms: Date.now() - started,
+        output: outputText, success: !output?.error
+      });
+      return { toolName, outputText };
+    };
+
+    const spawnCalls = result.toolCalls.filter((call) => call.function?.name === 'spawn_subagent');
+    const spawnResults = new Map();
+    if (spawnCalls.length > 1) {
+      const settled = await Promise.all(spawnCalls.map(async (call) => [call.id, await executeCall(call)]));
+      for (const [id, value] of settled) spawnResults.set(id, value);
+    }
+
+    for (const call of result.toolCalls) {
+      if (toolCallCount >= maxToolCalls) {
+        emitEvent(run.id, 'limit', { message: `Reached the per-turn limit of ${maxToolCalls} tool calls. Ask a follow-up to continue.` });
+        return;
+      }
+      toolCallCount += 1;
+      if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return;
+      if (!(await waitWhilePaused(run.id, signal))) return;
+      const { toolName, outputText } = spawnResults.get(call.id) || await executeCall(call);
       appendMessage({
         conversationId: run.conversation_id,
         runId: run.id,
@@ -386,13 +403,6 @@ async function executeAgentTurn(run, signal, cycle = 1) {
         metadata: { tool_call_id: call.id, name: toolName }
       });
       messages.push(canonicalMessage({ role: 'tool', tool_call_id: call.id, name: toolName, content: outputText }));
-      emitEvent(run.id, 'tool_end', {
-        id: call.id,
-        name: toolName,
-        duration_ms: Date.now() - started,
-        output: outputText,
-        success: !output?.error
-      });
     }
   }
   emitEvent(run.id, 'limit', { message: `Reached the per-turn limit of ${maxToolCalls} tool calls. Ask a follow-up to continue.` });
@@ -405,6 +415,7 @@ async function runChat(run, signal) {
   const result = await streamCompletion({
     model: run.executor_model,
     messages,
+    reasoningLevel: run.reasoning_level,
     signal,
     onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model, segment: 'chat' })
   });
@@ -455,6 +466,7 @@ async function reviewPersistentWork(run, signal) {
   }
   const result = await streamCompletion({
     model: run.reviewer_model,
+    reasoningLevel: run.reasoning_level,
     messages: context.messages,
     responseFormat: { type: 'json_object' },
     signal
@@ -552,11 +564,36 @@ async function runPersistent(initialRun, signal) {
   }
 }
 
+async function generatePlan(run, signal) {
+  const messages = loadConversationMessages(run.conversation_id, agentSystemPrompt, TOOL_DEFINITIONS);
+  messages.push({ role: 'user', content: 'PLAN MODE: Do not use any tools yet. Reply with a short numbered plan (5-12 steps) for completing the task above, including verification steps. Numbered list only.' });
+  const result = await streamCompletion({
+    model: run.executor_model, messages, reasoningLevel: run.reasoning_level, signal,
+    onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model, segment: 'plan' })
+  });
+  if (result.usage) emitEvent(run.id, 'model_usage', { model: run.executor_model, plan: true, ...result.usage });
+  const planText = result.content.trim();
+  const steps = parsePlanSteps(planText);
+  const todos = steps.map((title) => ({ title, status: 'pending' }));
+  updateRun(run.id, {
+    plan_text: planText, todo_json: JSON.stringify(todos),
+    status: 'awaiting_approval', updated_at: new Date().toISOString()
+  });
+  appendMessage({ conversationId: run.conversation_id, runId: run.id, role: 'assistant', content: planText });
+  emitEvent(run.id, 'plan', { plan: planText, steps });
+  emitEvent(run.id, 'todo_update', { todos });
+  emitEvent(run.id, 'status', { status: 'awaiting_approval' });
+}
+
 async function performRun(run, signal) {
   const startedAt = run.started_at || new Date().toISOString();
   updateRun(run.id, { status: 'running', started_at: startedAt, updated_at: new Date().toISOString() });
   emitEvent(run.id, 'status', { status: 'running', mode: run.mode });
   try {
+    if (run.plan_mode && !run.plan_approved && run.mode !== 'chat') {
+      await generatePlan(run, signal);
+      return;
+    }
     if (run.mode === 'chat') await runChat(run, signal);
     else if (run.mode === 'persistent') await runPersistent(run, signal);
     else await executeAgentTurn(run, signal, 1);
@@ -564,6 +601,9 @@ async function performRun(run, signal) {
     const latest = getRun(run.id);
     if (latest && ['running', 'queued'].includes(latest.status)) {
       setStatus(run.id, 'completed', { ended_at: new Date().toISOString() });
+    }
+    if (run.mode === 'persistent' && getRun(run.id)?.status === 'completed') {
+      emitEvent(run.id, 'notification', { kind: 'persistent_complete', title: 'Persistent run finished', message: run.prompt.slice(0, 140) });
     }
   } catch (error) {
     if (signal.aborted || currentStatus(run.id) === 'cancelled') return;
@@ -574,6 +614,9 @@ async function performRun(run, signal) {
         ? 'Provider access denied (HTTP 403). Check the model permissions and account access for this FreeInference key.'
         : error instanceof Error ? error.message : 'Agent run failed.';
     updateRun(run.id, { status: 'failed', error: message, ended_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+    if (run.mode === 'persistent') {
+      emitEvent(run.id, 'notification', { kind: 'persistent_failed', title: 'Persistent run failed', message: message.slice(0, 200) });
+    }
     emitEvent(run.id, 'error', { message });
     emitEvent(run.id, 'status', { status: 'failed', error: message });
   } finally {
@@ -618,6 +661,24 @@ export async function controlRun(runId, action) {
     updateRun(runId, { status: 'running', updated_at: new Date().toISOString() });
     emitEvent(runId, 'status', { status: 'running' });
     if (!activeRuns.has(runId)) startBackgroundRun(runId);
+    return getRun(runId);
+  }
+  if (action === 'approve_plan') {
+    if (run.status !== 'awaiting_approval') throw new Error('Run is not awaiting plan approval.');
+    updateRun(runId, { plan_approved: 1, status: 'running', updated_at: new Date().toISOString() });
+    appendMessage({
+      conversationId: run.conversation_id, runId: run.id, role: 'user',
+      content: `[Plan approved by user — execute this plan now, updating the todo checklist as you go]\n${run.plan_text || ''}`
+    });
+    emitEvent(runId, 'status', { status: 'running' });
+    if (!activeRuns.has(runId)) startBackgroundRun(runId);
+    return getRun(runId);
+  }
+  if (action === 'reject_plan') {
+    if (run.status !== 'awaiting_approval') throw new Error('Run is not awaiting plan approval.');
+    updateRun(runId, { status: 'cancelled', ended_at: new Date().toISOString(), updated_at: new Date().toISOString() });
+    emitEvent(runId, 'status', { status: 'cancelled' });
+    emitEvent(runId, 'complete', { reason: 'Plan rejected by the user.' });
     return getRun(runId);
   }
   if (action === 'stop') {

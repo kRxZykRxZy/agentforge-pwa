@@ -5,20 +5,21 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import {
   Activity, ArrowDown, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight,
   Clock3, Code2, Cpu, FileCode2, FileText, Folder, FolderOpen, Gauge, LoaderCircle,
-  LockKeyhole, Menu, MessageSquare, Server, Trash2,
+  Bell, BellRing, ListChecks, LockKeyhole, Menu, MessageSquare, Server, Trash2,
   MoreHorizontal, Pause, Play, Plus, RefreshCw, Send, Settings2, ShieldCheck, Sparkles,
   Square, Terminal, Wrench, X, Zap
 } from 'lucide-react';
 
 type Mode = 'chat' | 'agent' | 'persistent';
 type View = 'workspace' | 'files' | 'activity' | 'environments';
-type RunStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+type RunStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'awaiting_approval';
 type Model = { id: string; owned_by?: string | null };
 type Message = { id: string; role: string; content: string; metadata?: Record<string, unknown> | null; created_at: string };
 type Run = {
   id: string; conversation_id: string; mode: Mode; status: RunStatus; prompt: string;
   executor_model: string; reviewer_model?: string | null; duration_hours?: number | null;
   iteration: number; created_at: string; started_at?: string | null; expires_at?: string | null; error?: string | null;
+  reasoning_level?: string | null; plan_mode?: number; plan_text?: string | null; todo_json?: string | null;
 };
 type LiveEvent = {
   id?: number | string; event_id?: number; type: string; created_at?: string; token?: string; model?: string; cycle?: number;
@@ -28,7 +29,10 @@ type LiveEvent = {
 };
 type TreeEntry = { name: string; path: string; type: 'directory' | 'file'; size?: number; children?: TreeEntry[] };
 type Conversation = { id: string; mode: Mode; title: string; updated_at: string; last_message?: string | null };
-type ContextUsage = { estimatedTokens: number; thresholdTokens: number; percent: number; compacted: boolean; messages: number; lastPromptTokens?: number | null; cachedShare?: number | null };
+type ContextUsage = { estimatedTokens: number; thresholdTokens: number; percent: number; compacted: boolean; messages: number; lastPromptTokens?: number | null; cachedShare?: number | null;
+  usage?: { calls: number; promptTokens: number; completionTokens: number; cachedTokens: number; costUsd: number; cachedShare: number | null; byModel: Record<string, { calls: number; promptTokens: number; completionTokens: number; cachedTokens: number; costUsd: number }> } };
+type SandboxResources = { state: string; resources: { cpuLoadPercent: number; ramUsedMb: number; ramTotalMb: number; ramPercent: number; diskUsedMb: number; diskTotalMb: number; diskPercent: number } | null };
+type Todo = { title: string; status: 'pending' | 'in_progress' | 'done' };
 type Environment = { id: string; name: string; state: string; createdAt?: string | null; conversationId?: string | null; conversationTitle?: string | null; mode?: Mode | null; managed: boolean };
 type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }> };
 type StatusInfo = {
@@ -114,6 +118,10 @@ function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
   const [deletingChat, setDeletingChat] = useState<string | null>(null);
+  const [reasoningLevel, setReasoningLevel] = useState<string>(() => localStorage.getItem('agentforge:reasoning') || 'none');
+  const [planMode, setPlanMode] = useState(false);
+  const [resources, setResources] = useState<SandboxResources | null>(null);
+  const [notificationsOn, setNotificationsOn] = useState(() => localStorage.getItem('agentforge:notifications') === 'on');
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [environmentsLoading, setEnvironmentsLoading] = useState(false);
   const [deletingEnvironment, setDeletingEnvironment] = useState<string | null>(null);
@@ -288,7 +296,9 @@ function App() {
     localStorage.setItem('agentforge:conversation', conversationId);
     loadMessages(conversationId).catch(() => setMessages([]));
     loadContextUsage(conversationId);
-    const timer = window.setInterval(() => loadContextUsage(conversationId), 15000);
+    const loadResources = () => jsonFetch<SandboxResources>(`/api/conversations/${conversationId}/resources`).then(setResources).catch(() => setResources(null));
+    loadResources();
+    const timer = window.setInterval(() => { loadContextUsage(conversationId); loadResources(); }, 15000);
     return () => window.clearInterval(timer);
   }, [conversationId, authenticated, loadMessages, loadContextUsage]);
 
@@ -336,6 +346,10 @@ function App() {
       }
       if (event.type === 'assistant_message' || event.type === 'complete' || event.type === 'tool_start') { loadMessages(currentRun.conversation_id).catch(() => undefined); }
       if (event.type === 'error') setError(String(event.message || 'Run failed.'));
+      if (event.type === 'notification' && localStorage.getItem('agentforge:notifications') === 'on' && 'Notification' in window && Notification.permission === 'granted') {
+        new Notification(String(event.title || 'AgentForge'), { body: String(event.message || '') });
+      }
+      if (event.type === 'plan' || event.type === 'todo_update') loadRuns().catch(() => undefined);
     };
     const connect = async () => {
       if (!isFreshRun) {
@@ -389,7 +403,7 @@ function App() {
     if (!value || !status?.apiKeyReady) return;
     setError(''); setPrompt(''); resetStreaming();
     try {
-      const body: Record<string, unknown> = { mode, prompt: value, conversationId };
+      const body: Record<string, unknown> = { mode, prompt: value, conversationId, reasoningLevel, planMode };
       if (mode === 'chat') body.model = chatModel;
       if (mode === 'agent') body.model = agentModel;
       if (mode === 'persistent') {
@@ -421,7 +435,7 @@ function App() {
         setMessages(old => [...old, { id: crypto.randomUUID(), role: 'user', content: value, created_at: new Date().toISOString() }]);
         loadConversations().catch(() => undefined);
       } else {
-        const body: Record<string, unknown> = { mode, prompt: value, conversationId };
+        const body: Record<string, unknown> = { mode, prompt: value, conversationId, reasoningLevel, planMode };
         if (mode === 'chat') body.model = chatModel;
         if (mode === 'agent') body.model = agentModel;
         if (mode === 'persistent') { body.executorModel = executorModel; body.reviewerModel = reviewerModel; body.durationHours = durationHours; }
@@ -437,11 +451,11 @@ function App() {
     else startRun(event);
   };
 
-  const control = async (action: 'pause' | 'resume' | 'stop') => {
+  const control = async (action: 'pause' | 'resume' | 'stop' | 'approve_plan' | 'reject_plan') => {
     if (!currentRun) return;
     try {
       const result = await jsonFetch<{ run: Run }>(`/api/runs/${currentRun.id}/action`, { method: 'POST', body: JSON.stringify({ action }) });
-      setCurrentRun(result.run);
+      setCurrentRun(result.run); loadedRunRef.current = null;
     } catch (err) { setError(err instanceof Error ? err.message : 'Run control failed.'); }
   };
 
@@ -523,6 +537,35 @@ function App() {
     return items;
   }, []);
 
+  const subagents = (() => {
+    const map = new Map<string, { id: string; task: string; model: string; status: string; tools: number; result: string }>();
+    for (const event of events) {
+      const id = typeof event.subagent_id === 'string' ? event.subagent_id : null;
+      if (!id) continue;
+      const entry = map.get(id) || { id, task: '', model: '', status: 'running', tools: 0, result: '' };
+      if (event.type === 'subagent_start') { entry.task = String(event.task || ''); entry.model = String(event.model || ''); entry.status = 'running'; }
+      if (event.type === 'tool_end') entry.tools += 1;
+      if (event.type === 'subagent_complete') { entry.status = 'done'; entry.result = String(event.result || ''); }
+      if (event.type === 'subagent_error') { entry.status = 'failed'; entry.result = String(event.message || ''); }
+      map.set(id, entry);
+    }
+    return [...map.values()];
+  })();
+  const todos: Todo[] = (() => {
+    const fromEvent = [...events].reverse().find(event => event.type === 'todo_update');
+    if (Array.isArray(fromEvent?.todos)) return fromEvent.todos as Todo[];
+    try { return currentRun?.todo_json ? JSON.parse(currentRun.todo_json) as Todo[] : []; } catch { return []; }
+  })();
+  const planText = [...events].reverse().find(event => event.type === 'plan')?.plan as string | undefined || currentRun?.plan_text || '';
+  const toggleNotifications = async () => {
+    if (!notificationsOn && 'Notification' in window && Notification.permission === 'default') {
+      await Notification.requestPermission();
+    }
+    const next = !notificationsOn;
+    setNotificationsOn(next);
+    localStorage.setItem('agentforge:notifications', next ? 'on' : 'off');
+  };
+
   const chatTimeline = [
     ...messages.filter(message => message.role !== 'tool').map(message => ({
       kind: 'message' as const,
@@ -563,7 +606,7 @@ function App() {
           {contextUsage && <div className="context-usage" title={'Estimated context tokens. Compaction runs above ' + contextUsage.thresholdTokens.toLocaleString() + ' tokens.'}>
             <div className="context-usage-row"><span>Context</span><strong>{Math.round(contextUsage.estimatedTokens / 1000)}k / {Math.round(contextUsage.thresholdTokens / 1000)}k</strong></div>
             <div className="context-bar"><i style={{ width: Math.max(1, Math.min(100, contextUsage.percent)) + '%' }} /></div>
-            <small>{contextUsage.percent}% of compaction limit{contextUsage.compacted ? ' · compacted' : ''}{contextUsage.cachedShare != null ? ' · ' + Math.round(contextUsage.cachedShare * 100) + '% cached' : ''}</small>
+            <small>{contextUsage.percent}% of compaction limit{contextUsage.compacted ? ' · compacted' : ''}{contextUsage.cachedShare != null ? ' · ' + Math.round(contextUsage.cachedShare) + '% cached' : ''}</small>
           </div>}
           <div className="workspace-health"><span className={`health-dot ${runnerState}`} /><div><strong>Daytona {runnerState === 'checking' ? 'checking' : runnerState}</strong><small>Persistent sandbox</small></div><MoreHorizontal size={16} /></div>
           <div className="provider-mini"><span className={`health-dot ${status?.apiKeyReady ? 'online' : 'offline'}`} /><div><strong>FreeInference</strong><small>{status?.apiKeyReady ? 'API key configured' : 'API key missing'}</small></div><a href="https://doc.freeinference.org/quickstart" target="_blank" rel="noreferrer" aria-label="FreeInference quickstart"><ArrowUpRight size={15} /></a></div>
@@ -579,7 +622,7 @@ function App() {
           <div className="topbar-right">
             <div className={`connection-chip ${status?.apiKeyReady ? '' : 'warning'}`}><span className="health-dot" />{status?.apiKeyReady ? 'Provider connected' : 'API key needed'}</div>
             {installPrompt && <button className="install-button" onClick={installApp}><ArrowDown size={14} /> Install app</button>}
-            <button className="icon-button mobile-inspector-toggle" onClick={() => setShowMobileInspector(open => !open)} title="Toggle live activity"><Activity size={16} /></button><button className="icon-button" onClick={() => { refreshStatus(); if (status?.apiKeyReady) loadModels(); loadTree(); }} title="Refresh workspace"><RefreshCw size={16} /></button>
+            <button className="icon-button" onClick={toggleNotifications} title={notificationsOn ? 'Notifications on (persistent finish/fail)' : 'Enable notifications for persistent finish/fail'}>{notificationsOn ? <BellRing size={16} /> : <Bell size={16} />}</button><button className="icon-button mobile-inspector-toggle" onClick={() => setShowMobileInspector(open => !open)} title="Toggle live activity"><Activity size={16} /></button><button className="icon-button" onClick={() => { refreshStatus(); if (status?.apiKeyReady) loadModels(); loadTree(); }} title="Refresh workspace"><RefreshCw size={16} /></button>
           </div>
         </header>
 
@@ -681,7 +724,7 @@ function App() {
                 {currentRun && currentRun.mode !== 'persistent' && runLive && <div className="active-run-strip"><div className="live-indicator"><i /> RUN IN PROGRESS</div><span>{currentRun.executor_model}</span><div className="strip-spacer" /><button className="stop-control" onClick={() => control('stop')}><Square size={12} /> Stop</button></div>}
                 <form className="composer" onSubmit={handleSubmit}>
                   <textarea ref={promptRef} rows={2} value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={onPromptKeyDown} placeholder={mode === 'chat' ? 'Ask anything…' : mode === 'agent' ? 'Describe what you want the agent to build or do…' : runLive ? 'Send a follow-up instruction to the persistent agent…' : 'Set a goal for the persistent agent…'} disabled={!status?.apiKeyReady} />
-                  <div className="composer-footer"><div className="composer-meta"><span className="model-tag"><Cpu size={13} /> {currentModel}</span>{mode === 'agent' && <span><Wrench size={12} /> Tools enabled</span>}{mode === 'persistent' && <span><Gauge size={12} /> Two-model loop</span>}</div><div className="composer-actions"><span className="keyboard-hint">↵ to send · Shift + ↵ for new line</span><button className="send-button" disabled={!prompt.trim() || !status?.apiKeyReady}><Send size={15} /></button></div></div>
+                  <div className="composer-footer"><div className="composer-meta"><span className="model-tag"><Cpu size={13} /><select className="model-picker" value={currentModel} onChange={e => { if (mode === 'chat') setChatModel(e.target.value); else if (mode === 'persistent') setExecutorModel(e.target.value); else setAgentModel(e.target.value); }} title="Model">{availableModels.map(model => <option key={model.id} value={model.id}>{model.id}</option>)}</select></span><select className="reasoning-picker" value={reasoningLevel} onChange={e => { setReasoningLevel(e.target.value); localStorage.setItem('agentforge:reasoning', e.target.value); }} title="Reasoning effort"><option value="none">Reasoning: none</option><option value="low">Reasoning: low</option><option value="medium">Reasoning: medium</option><option value="high">Reasoning: high</option></select>{mode !== 'chat' && <button type="button" className={`plan-toggle ${planMode ? 'on' : ''}`} onClick={() => setPlanMode(value => !value)} title="Plan first, approve steps before executing"><ListChecks size={12} /> Plan mode</button>}{mode === 'agent' && <span><Wrench size={12} /> Tools enabled</span>}{mode === 'persistent' && <span><Gauge size={12} /> Two-model loop</span>}</div><div className="composer-actions"><span className="keyboard-hint">↵ to send · Shift + ↵ for new line</span><button className="send-button" disabled={!prompt.trim() || !status?.apiKeyReady}><Send size={15} /></button></div></div>
                 </form>
                 <div className="composer-disclaimer">{mode === 'chat' ? 'Chat mode does not access your workspace or execute tools.' : 'Shell commands execute inside your persistent Daytona sandbox, not on your host machine.'} FreeInference may log prompts and responses for research; do not submit secrets. <a href="https://doc.freeinference.org/models" target="_blank" rel="noreferrer">Model info <ArrowUpRight size={11} /></a></div>
               </div>
@@ -707,6 +750,11 @@ function App() {
                     <div className="inspector-empty"><Sparkles size={16} /><span>The reviewer will inspect progress after each execution cycle.</span></div>
                   )}
                 </div>
+                {currentRun.status === 'awaiting_approval' && <div className="inspector-section"><div className="section-title"><span>PLAN — APPROVE TO EXECUTE</span></div><div className="plan-card"><div className="message-text"><ReactMarkdown remarkPlugins={[remarkGfm]}>{planText}</ReactMarkdown></div><div className="plan-actions"><button className="primary-button" onClick={() => control('approve_plan')}><Check size={14} /> Approve plan</button><button className="danger-button" onClick={() => control('reject_plan')}><X size={14} /> Reject</button></div></div></div>}
+                {todos.length > 0 && <div className="inspector-section"><div className="section-title"><span>TODO / PROGRESS</span><span>{todos.filter(todo => todo.status === 'done').length}/{todos.length}</span></div><div className="todo-list">{todos.map((todo, i) => <div key={i} className={`todo-item ${todo.status}`}><span className="todo-check">{todo.status === 'done' ? <Check size={12} /> : todo.status === 'in_progress' ? <LoaderCircle className="spin" size={12} /> : <span className="todo-dot" />}</span><span>{todo.title}</span></div>)}</div></div>}
+                {subagents.length > 0 && <div className="inspector-section"><div className="section-title"><span>SUBAGENTS</span><span>{subagents.filter(agent => agent.status === 'running').length} running</span></div><div className="subagent-panel">{subagents.map(agent => <div key={agent.id} className={`subagent-card ${agent.status}`}><div className="subagent-head"><Bot size={13} /><strong>{agent.model || 'subagent'}</strong><span className={`status-pill ${agent.status === 'done' ? 'completed' : agent.status === 'failed' ? 'failed' : 'running'}`}><i />{agent.status}</span></div><p>{agent.task}</p><small>{agent.tools} tool calls{agent.result ? ' · ' + agent.result.slice(0, 160) : ''}</small></div>)}</div></div>}
+                {contextUsage?.usage && contextUsage.usage.calls > 0 && <div className="inspector-section"><div className="section-title"><span>TOKENS / COST / CACHE</span></div><div className="detail-list"><div><span>Model calls</span><strong>{contextUsage.usage.calls}</strong></div><div><span>Input tokens</span><strong>{contextUsage.usage.promptTokens.toLocaleString()}</strong></div><div><span>Output tokens</span><strong>{contextUsage.usage.completionTokens.toLocaleString()}</strong></div><div><span>Cached input</span><strong>{contextUsage.usage.cachedShare ?? 0}%</strong></div><div><span>Cost</span><strong>${contextUsage.usage.costUsd.toFixed(4)}</strong></div>{Object.entries(contextUsage.usage.byModel).map(([model, bucket]) => <div key={model}><span className="mono">{model}</span><strong>{bucket.calls} calls · ${bucket.costUsd.toFixed(4)}</strong></div>)}</div></div>}
+                {resources && <div className="inspector-section"><div className="section-title"><span>SANDBOX RESOURCES</span><span>{resources.state}</span></div>{resources.resources ? <div className="resource-list">{([['CPU load', resources.resources.cpuLoadPercent, ''], ['RAM', resources.resources.ramPercent, Math.round(resources.resources.ramUsedMb / 102.4) / 10 + ' / ' + Math.round(resources.resources.ramTotalMb / 102.4) / 10 + ' GB'], ['Disk', resources.resources.diskPercent, Math.round(resources.resources.diskUsedMb / 102.4) / 10 + ' / ' + Math.round(resources.resources.diskTotalMb / 102.4) / 10 + ' GB']] as Array<[string, number, string]>).map(([label, percent, detail]) => <div key={label} className="resource-row"><div className="context-usage-row"><span>{label}</span><strong>{percent}%{detail ? ' · ' + detail : ''}</strong></div><div className="context-bar"><i style={{ width: Math.max(1, Math.min(100, percent)) + '%' }} /></div></div>)}</div> : <div className="inspector-empty"><Server size={16} /><span>Sandbox {resources.state} — auto-pauses when idle, resumes on next run.</span></div>}</div>}
                 <div className="inspector-section"><div className="section-title"><span>RUN DETAILS</span></div><div className="detail-list"><div><span>Run ID</span><code>{currentRun.id.slice(0, 8)}</code></div><div><span>Started</span><strong>{fmtTime(currentRun.started_at || currentRun.created_at)}</strong></div><div><span>Deadline</span><strong>{currentRun.expires_at ? new Date(currentRun.expires_at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '—'}</strong></div><div><span>Mode</span><strong className="capitalize">{currentRun.mode}</strong></div></div></div>
               </> : <div className="inspector-zero"><div className="empty-icon"><Activity size={22} /></div><strong>Nothing running</strong><p>Start a chat or agent task to see live execution details.</p></div>}
               <div className="inspector-footer"><ShieldCheck size={14} /><span>Provider key stays on the backend. Daytona sandboxes are isolated from the web service.</span></div>
