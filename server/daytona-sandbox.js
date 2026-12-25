@@ -132,6 +132,84 @@ export async function prepareSandboxReplacingBashless(sandbox, {
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const defaultSuffix = () => randomBytes(3).toString('hex');
 
+// --- Idle auto-pause guard ----------------------------------------------
+// A sandbox may only be paused when its conversation is truly idle: no
+// queued/running run and no sandbox operation (shell command, file op,
+// environment setup) in flight. The old sweeper/file-browse path checked
+// run status in one query and paused later, so a run or tool starting in
+// between got its sandbox stopped underneath it; persistent runs also
+// paused between cycles while still active. The check now lives inside
+// the pause itself (see pauseConversationSandbox) and this tracker makes
+// in-flight operations visible to it. 'paused'/'awaiting_approval' runs
+// do not block: pausing is exactly what a paused run wants, and an
+// awaiting-approval sandbox resumes on approval.
+export const SANDBOX_PAUSE_BLOCKING_RUN_STATUSES = ['queued', 'running'];
+
+export function sandboxPauseBlockReason({ runStatuses = [], activeOperations = 0 } = {}) {
+  if (runStatuses.some((status) => SANDBOX_PAUSE_BLOCKING_RUN_STATUSES.includes(status))) {
+    return 'active_run';
+  }
+  if (activeOperations > 0) return 'active_tool';
+  return null;
+}
+
+export function createSandboxActivityTracker() {
+  const counts = new Map();
+  const pausing = new Set();
+  const pauseWaiters = new Map();
+
+  return {
+    // Returns an end() function, or null while a pause is in progress
+    // (caller waits, then retries). Check + increment are synchronous so
+    // a pause starting in the same tick either sees the operation or the
+    // operation sees the pause — never neither.
+    begin(conversationId) {
+      if (!conversationId) return () => {};
+      if (pausing.has(conversationId)) return null;
+      counts.set(conversationId, (counts.get(conversationId) || 0) + 1);
+      let ended = false;
+      return () => {
+        if (ended) return;
+        ended = true;
+        const next = (counts.get(conversationId) || 1) - 1;
+        if (next <= 0) counts.delete(conversationId);
+        else counts.set(conversationId, next);
+      };
+    },
+    activeCount(conversationId) {
+      return counts.get(conversationId) || 0;
+    },
+    isPausing(conversationId) {
+      return pausing.has(conversationId);
+    },
+    // Atomically claim the pause slot when nothing is in flight. Returns
+    // an end() function, or null when an operation is active or another
+    // pause is already running.
+    tryBeginPause(conversationId) {
+      if (!conversationId) return () => {};
+      if (pausing.has(conversationId) || (counts.get(conversationId) || 0) > 0) return null;
+      pausing.add(conversationId);
+      let ended = false;
+      return () => {
+        if (ended) return;
+        ended = true;
+        pausing.delete(conversationId);
+        const waiters = pauseWaiters.get(conversationId) || [];
+        pauseWaiters.delete(conversationId);
+        for (const resolve of waiters) resolve();
+      };
+    },
+    waitForPause(conversationId) {
+      if (!conversationId || !pausing.has(conversationId)) return Promise.resolve();
+      return new Promise((resolve) => {
+        const waiters = pauseWaiters.get(conversationId) || [];
+        waiters.push(resolve);
+        pauseWaiters.set(conversationId, waiters);
+      });
+    }
+  };
+}
+
 // --- Sandbox limit -------------------------------------------------------
 // Hard cap on AgentForge sandboxes in total. Stopped, paused and archived
 // sandboxes still exist (and still hold disk), so they count; only

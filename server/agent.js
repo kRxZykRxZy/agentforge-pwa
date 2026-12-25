@@ -587,10 +587,11 @@ async function runPersistent(initialRun, signal) {
       role: 'user',
       content: `Supervisor review after cycle ${cycle}:\n${review.findings.map((item) => `- ${item}`).join('\n')}\n\nNext instruction: ${review.next_instruction || 'Continue checking the goal for missing implementation and validation.'}`
     });
-    await pauseConversationSandbox(run.conversation_id).catch((error) => {
-      emitEvent(run.id, 'sandbox_pause_error', { message: error instanceof Error ? error.message : 'Could not pause Daytona workspace.' });
-    });
-    emitEvent(run.id, 'sandbox_paused', { reason: 'between_persistent_cycles' });
+    // No pause between cycles: the run is still active, and stopping
+    // the sandbox here is what left the next cycle facing a stopped
+    // sandbox / unresolved container IP. Idle auto-pause only applies
+    // once no run or tool is active; the sandbox pauses when the run
+    // finishes or is paused by the user.
     const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
     emitEvent(run.id, 'persistent_wait', { seconds: Math.min(reviewIntervalSeconds, remaining), remaining_seconds: remaining });
     if (remaining > 0 && !await sleepWithControl(run.id, Math.min(reviewIntervalSeconds, remaining), signal)) return;

@@ -346,3 +346,54 @@ test('deleteSandboxCompletely stops started, tolerates gone and destroying', asy
     deleteSandboxCompletely(realFailure, { refresh: async () => ({ id: 's5', state: 'stopped' }) }),
     /permission denied/);
 });
+
+test('idle auto-pause is blocked by an active run or tool, allowed when idle', async () => {
+  const { sandboxPauseBlockReason, createSandboxActivityTracker } =
+    await import('../server/daytona-sandbox.js');
+
+  // Active persistent/agent run: never pause, whatever else is true.
+  assert.equal(sandboxPauseBlockReason({ runStatuses: ['running'] }), 'active_run');
+  assert.equal(sandboxPauseBlockReason({ runStatuses: ['queued'] }), 'active_run');
+  assert.equal(
+    sandboxPauseBlockReason({ runStatuses: ['completed', 'running'], activeOperations: 2 }),
+    'active_run');
+  // Tool in flight with no run row yet (file browse, setup): blocked.
+  assert.equal(sandboxPauseBlockReason({ runStatuses: [], activeOperations: 1 }), 'active_tool');
+  // Truly idle, finished, user-paused and awaiting-approval: pausable.
+  assert.equal(sandboxPauseBlockReason({ runStatuses: [] }), null);
+  assert.equal(sandboxPauseBlockReason({ runStatuses: ['completed', 'failed'] }), null);
+  assert.equal(sandboxPauseBlockReason({ runStatuses: ['paused'] }), null);
+  assert.equal(sandboxPauseBlockReason({ runStatuses: ['awaiting_approval'] }), null);
+
+  const tracker = createSandboxActivityTracker();
+  const endTool = tracker.begin('conv-1');
+  assert.equal(tracker.activeCount('conv-1'), 1);
+  // Pause cannot claim the slot while a tool is in flight.
+  assert.equal(tracker.tryBeginPause('conv-1'), null);
+  endTool();
+  endTool(); // idempotent
+  assert.equal(tracker.activeCount('conv-1'), 0);
+
+  const endPause = tracker.tryBeginPause('conv-1');
+  assert.equal(typeof endPause, 'function');
+  // A tool starting during the pause waits instead of running on a
+  // sandbox that is being stopped; a second pause is refused too.
+  assert.equal(tracker.begin('conv-1'), null);
+  assert.equal(tracker.tryBeginPause('conv-1'), null);
+  let woke = false;
+  const waiting = tracker.waitForPause('conv-1').then(() => { woke = true; });
+  await Promise.resolve();
+  assert.equal(woke, false);
+  endPause();
+  await waiting;
+  assert.equal(woke, true);
+  const endTool2 = tracker.begin('conv-1');
+  assert.equal(tracker.activeCount('conv-1'), 1);
+  endTool2();
+
+  // Other conversations are unaffected.
+  const endOther = tracker.begin('conv-2');
+  assert.equal(tracker.activeCount('conv-1'), 0);
+  assert.equal(typeof tracker.tryBeginPause('conv-1'), 'function');
+  endOther();
+});

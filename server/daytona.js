@@ -3,7 +3,7 @@ import { buildWorkspaceImage, isMissingBashError, safeDaytonaDetail, WORKSPACE_S
 import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
 import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
-import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless, ensureShellSession, executeSessionCommandWithRecovery, withDeadline, enqueueSessionCommand, isCommandTimeoutError, isContainerIpError, recoverWedgedSession, assertSandboxLimit, sandboxLimitInfo, sandboxLimitFromEnv, deleteSandboxCompletely, SandboxLimitError } from './daytona-sandbox.js';
+import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless, ensureShellSession, executeSessionCommandWithRecovery, withDeadline, enqueueSessionCommand, isCommandTimeoutError, isContainerIpError, recoverWedgedSession, assertSandboxLimit, sandboxLimitInfo, sandboxLimitFromEnv, deleteSandboxCompletely, SandboxLimitError, createSandboxActivityTracker, sandboxPauseBlockReason, SANDBOX_PAUSE_BLOCKING_RUN_STATUSES } from './daytona-sandbox.js';
 
 export { SandboxLimitError };
 
@@ -18,6 +18,25 @@ const SESSION_ID = 'agentforge-shell';
 const SANDBOX_RESOURCES = { cpu: 2, memory: 4, disk: 10 };
 const contexts = new Map();
 const locks = new Map();
+// In-flight sandbox operations per conversation. Idle auto-pause must
+// never stop a sandbox while a run/tool is using it (see
+// sandboxPauseBlockReason); every operation below registers here.
+const sandboxActivity = createSandboxActivityTracker();
+
+async function withSandboxActivity(conversationId, callback) {
+  let end = sandboxActivity.begin(conversationId);
+  while (!end) {
+    // A pause is in progress: wait for it, then register. Callers that
+    // need a started sandbox re-check/restart state after this.
+    await sandboxActivity.waitForPause(conversationId);
+    end = sandboxActivity.begin(conversationId);
+  }
+  try {
+    return await callback();
+  } finally {
+    end();
+  }
+}
 let client;
 let authCheckCache = null;
 let authCheckPromise = null;
@@ -203,6 +222,12 @@ async function ensureToolsInstalled(sandbox) {
 }
 
 export async function getConversationEnvironment(conversationId) {
+  // Register before taking the conversation lock so a pause queued on
+  // the same lock sees this setup as in flight and backs off.
+  return withSandboxActivity(conversationId, () => getConversationEnvironmentNow(conversationId));
+}
+
+async function getConversationEnvironmentNow(conversationId) {
   if (!conversationId) throw new Error('A conversation ID is required to open a Daytona workspace.');
   let stage = 'load_conversation';
   try { return await withConversationLock(conversationId, async () => {
@@ -364,8 +389,11 @@ export async function getConversationEnvironment(conversationId) {
 }
 
 export async function runSandboxCommand(environment, command, options = {}) {
-  // One shell session = one command at a time (see enqueueSessionCommand).
-  return enqueueSessionCommand(environment, () => runSandboxCommandNow(environment, command, options));
+  // Activity spans the queue wait too: a queued command is still a tool
+  // the sandbox must stay up for. One shell session = one command at a
+  // time (see enqueueSessionCommand).
+  return withSandboxActivity(environment?.conversationId, () =>
+    enqueueSessionCommand(environment, () => runSandboxCommandNow(environment, command, options)));
 }
 
 async function runSandboxCommandNow(environment, command, {
@@ -465,6 +493,10 @@ async function runSandboxCommandNow(environment, command, {
 }
 
 export async function readWorkspaceFile(environment, inputPath) {
+  return withSandboxActivity(environment?.conversationId, () => readWorkspaceFileNow(environment, inputPath));
+}
+
+async function readWorkspaceFileNow(environment, inputPath) {
   const absolute = safeWorkspacePath(inputPath);
   const base = path.basename(absolute);
   if (base.startsWith('.env') && base !== '.env.example') throw new Error('Environment files are hidden.');
@@ -477,6 +509,10 @@ export async function readWorkspaceFile(environment, inputPath) {
 }
 
 export async function writeWorkspaceFile(environment, inputPath, content) {
+  return withSandboxActivity(environment?.conversationId, () => writeWorkspaceFileNow(environment, inputPath, content));
+}
+
+async function writeWorkspaceFileNow(environment, inputPath, content) {
   const absolute = safeWorkspacePath(inputPath);
   if (typeof content !== 'string') throw new Error('File content must be text.');
   const bytes = Buffer.byteLength(content, 'utf8');
@@ -487,6 +523,10 @@ export async function writeWorkspaceFile(environment, inputPath, content) {
 }
 
 export async function listWorkspaceFiles(environment, inputPath = '.', depth = 4) {
+  return withSandboxActivity(environment?.conversationId, () => listWorkspaceFilesNow(environment, inputPath, depth));
+}
+
+async function listWorkspaceFilesNow(environment, inputPath = '.', depth = 4) {
   const absolute = safeWorkspacePath(inputPath);
   const maxDepth = Math.max(1, Math.min(6, Number(depth) || 4));
   const command = `find ${shellQuote(absolute)} -mindepth 1 -maxdepth ${maxDepth} \\( -type d \\( -name node_modules -o -name .git -o -name dist -o -name .cache \\) -prune \\) -o \\( -type f -name '.env*' ! -name '.env.example' -prune \\) -o -printf '%y\\t%p\\t%s\\n' | sort | head -500`;
@@ -523,6 +563,10 @@ export async function listWorkspaceFiles(environment, inputPath = '.', depth = 4
 }
 
 export async function searchWorkspaceFiles(environment, query) {
+  return withSandboxActivity(environment?.conversationId, () => searchWorkspaceFilesNow(environment, query));
+}
+
+async function searchWorkspaceFilesNow(environment, query) {
   const value = String(query || '').trim();
   if (!value) throw new Error('Search query is required.');
   const command = `grep -RniF --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=.cache --exclude='.env' --exclude='.env.*' -- ${shellQuote(value)} ${WORKSPACE} 2>/dev/null | head -100`;
@@ -543,24 +587,45 @@ export async function searchWorkspaceFiles(environment, query) {
 export async function pauseConversationSandbox(conversationId) {
   if (!conversationId) return { paused: false, reason: 'no_conversation' };
   return withConversationLock(conversationId, async () => {
-    const row = db.prepare('SELECT daytona_sandbox_id FROM conversations WHERE id = ?').get(conversationId);
-    if (!row?.daytona_sandbox_id) return { paused: false, reason: 'no_sandbox' };
-    let sandbox = contexts.get(conversationId)?.sandbox || null;
-    if (!sandbox) sandbox = await getClient().get(row.daytona_sandbox_id);
-    await sandbox.refreshData();
-    if (sandbox.state === 'started') {
-      try { await sandbox.pause(180); }
-      catch { await sandbox.stop(180); }
-      await sandbox.refreshData();
+    // Re-check inside the lock, immediately before pausing: checking in
+    // the caller (sweeper query, file-browse finally) raced with a run
+    // or tool starting in between and stopped the sandbox underneath
+    // an active persistent run. Only a truly idle conversation pauses:
+    // no queued/running run, no sandbox operation in flight.
+    const placeholders = SANDBOX_PAUSE_BLOCKING_RUN_STATUSES.map(() => '?').join(', ');
+    const runStatuses = db.prepare(
+      `SELECT status FROM runs WHERE conversation_id = ? AND status IN (${placeholders})`
+    ).all(conversationId, ...SANDBOX_PAUSE_BLOCKING_RUN_STATUSES).map((row) => row.status);
+    const activeOperations = sandboxActivity.activeCount(conversationId);
+    const blockReason = sandboxPauseBlockReason({ runStatuses, activeOperations });
+    if (blockReason) {
+      return { paused: false, reason: blockReason, activeOperations };
     }
-    return { paused: sandbox.state === 'paused' || sandbox.state === 'stopped', state: sandbox.state };
+    const endPause = sandboxActivity.tryBeginPause(conversationId);
+    if (!endPause) return { paused: false, reason: 'active_tool', activeOperations };
+    try {
+      const row = db.prepare('SELECT daytona_sandbox_id FROM conversations WHERE id = ?').get(conversationId);
+      if (!row?.daytona_sandbox_id) return { paused: false, reason: 'no_sandbox' };
+      let sandbox = contexts.get(conversationId)?.sandbox || null;
+      if (!sandbox) sandbox = await getClient().get(row.daytona_sandbox_id);
+      await sandbox.refreshData();
+      if (sandbox.state === 'started') {
+        try { await sandbox.pause(180); }
+        catch { await sandbox.stop(180); }
+        await sandbox.refreshData();
+      }
+      return { paused: sandbox.state === 'paused' || sandbox.state === 'stopped', state: sandbox.state };
+    } finally {
+      endPause();
+    }
   });
 }
 
 export async function pauseConversationSandboxIfIdle(conversationId) {
-  if (!conversationId) return;
-  const active = db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND status IN ('queued', 'running', 'paused') LIMIT 1").get(conversationId);
-  if (!active) await pauseConversationSandbox(conversationId);
+  if (!conversationId) return { paused: false, reason: 'no_conversation' };
+  // The guard inside pauseConversationSandbox decides; no separate
+  // check-then-pause here (that was the race).
+  return pauseConversationSandbox(conversationId);
 }
 
 export async function terminateConversationCommands(conversationId) {
@@ -652,6 +717,10 @@ export async function deleteManagedEnvironment(sandboxId) {
 import { parseSandboxResources } from './features.js';
 
 export async function getSandboxResources(conversationId) {
+  return withSandboxActivity(conversationId, () => getSandboxResourcesNow(conversationId));
+}
+
+async function getSandboxResourcesNow(conversationId) {
   const row = db.prepare('SELECT daytona_sandbox_id FROM conversations WHERE id = ?').get(conversationId);
   if (!row?.daytona_sandbox_id) return { state: 'none', resources: null };
   const cached = contexts.get(conversationId);
@@ -674,6 +743,9 @@ export async function getSandboxResources(conversationId) {
 // Idle auto-pause: periodically pause sandboxes whose conversation has
 // no active run and has been idle past the threshold. Runs already pause
 // on finish; this catches environments opened for file browsing etc.
+// The query is only a candidate filter — pauseConversationSandbox
+// re-checks run/tool activity inside the conversation lock, so a run
+// starting after this query is never stopped by the sweep.
 let idleTimer = null;
 export function startIdleAutoPause() {
   if (idleTimer) return idleTimer;
