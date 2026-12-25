@@ -497,3 +497,23 @@ body{background:var(--wa-bg);color:var(--wa-text)}
 .memory-form input,.memory-form textarea,.memory-form select{background:var(--wa-panel);border:1px solid var(--wa-border);border-radius:10px;color:var(--wa-text);padding:11px 12px;font-size:13px;outline:0}
 .memory-form textarea{min-height:84px;resize:vertical}
 @media(max-width:860px){.tools-content{padding:18px 14px 90px}.tools-subtabs{padding:10px 12px}.preview-frame{min-height:60dvh}}
+
+/* Environments mobile overflow fix */
+.environments-page,.environment-list,.environment-card{min-width:0;max-width:100%;box-sizing:border-box}
+.environment-list{grid-template-columns:minmax(0,1fr)}
+.environment-card{overflow:hidden}
+.environment-card-main{flex-wrap:wrap}
+.environment-info{flex:1 1 calc(100% - 48px);min-width:0}
+.environment-info strong,.environment-info small,.environment-info code{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;word-break:break-word;line-height:1.45}
+.environment-state{margin-left:48px}
+.environment-card-footer{flex-wrap:wrap}
+.environment-card-footer>span{min-width:0;overflow-wrap:anywhere}
+.environment-card-footer .danger-button{flex:1 1 100%;width:100%;white-space:normal}
+@media(max-width:600px){
+ .environments-page .page-title-row{align-items:flex-start;flex-wrap:wrap}
+ .environments-page .page-title-row>div{min-width:0;flex:1 1 100%}
+ .environments-page .page-title-row .secondary-button{flex:0 0 auto}
+ .environment-summary{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .environment-summary>div{min-width:0;box-sizing:border-box}
+ .environment-summary span{overflow-wrap:anywhere}
+}
