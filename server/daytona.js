@@ -12,7 +12,7 @@ const IMAGE_REF = 'node:22-bookworm-slim';
 const WORKSPACE = '/workspace';
 const SESSION_ID = 'agentforge-shell';
 // v0 resources are plain cpu cores / GiB.
-const SANDBOX_RESOURCES = { cpu: 2, memory: 4, disk: 20 };
+const SANDBOX_RESOURCES = { cpu: 2, memory: 4, disk: 10 };
 const contexts = new Map();
 const locks = new Map();
 let client;
