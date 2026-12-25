@@ -181,3 +181,74 @@ export async function getOrCreateConversationSandbox(daytona, conversationId, cr
   }
   throw lastConflict || new Error(`Could not create a Daytona sandbox for conversation ${conversationId}.`);
 }
+
+// --- Shell session recovery ---------------------------------------------
+// Sessions do not survive every sandbox pause/restart/toolbox recycle, so
+// a cached or DB-stored session ID can be stale: executeSessionCommand
+// then fails with "session not found" (shell_exec). Always verify/create
+// the session before executing, and on a not-found error clear the stale
+// ID, recreate the session and retry the command exactly once.
+
+export function isSessionNotFoundError(error) {
+  const status = daytonaErrorStatus(error);
+  const text = [
+    error?.message, error?.result,
+    error?.response?.data?.message, error?.response?.data?.error,
+    error?.data?.message, error?.cause?.message
+  ].filter(Boolean).join(' ');
+  if (/session[^.]{0,40}(not found|does not exist|no such)/i.test(text)) return true;
+  if (/no such session|unknown session/i.test(text)) return true;
+  // A 404 from a session endpoint is a missing session, not a missing sandbox.
+  return status === 404 && /session/i.test(text);
+}
+
+function isSessionAlreadyExistsError(error) {
+  const text = String(error?.message || '');
+  return /session[^.]{0,40}already exists/i.test(text) || daytonaErrorStatus(error) === 409;
+}
+
+/** Verify the session exists, creating it first if it does not. */
+export async function ensureShellSession(processApi, sessionId) {
+  try {
+    await processApi.getSession(sessionId);
+    return { id: sessionId, created: false };
+  } catch (error) {
+    if (!isSessionNotFoundError(error) && daytonaErrorStatus(error) !== 404) throw error;
+  }
+  try {
+    await processApi.createSession(sessionId);
+    return { id: sessionId, created: true };
+  } catch (error) {
+    if (isSessionAlreadyExistsError(error)) return { id: sessionId, created: false };
+    throw error;
+  }
+}
+
+/**
+ * Execute a session command, recreating a stale session and retrying once
+ * on "session not found". `onStaleSession(oldId)` runs before recreation
+ * (clear the stored ID); `onSessionReady(session)` after (persist it).
+ * `initCommand` re-establishes cwd/env in the fresh session.
+ */
+export async function executeSessionCommandWithRecovery(environment, command, seconds, {
+  initCommand = null,
+  onStaleSession = null,
+  onSessionReady = null
+} = {}) {
+  const processApi = environment.sandbox.process;
+  try {
+    return await processApi.executeSessionCommand(environment.session.id, { command }, seconds);
+  } catch (error) {
+    if (!isSessionNotFoundError(error)) throw error;
+    const staleId = environment.session.id;
+    onStaleSession?.(staleId);
+    environment.session = null;
+    const session = await ensureShellSession(processApi, staleId);
+    environment.session = { id: session.id };
+    if (initCommand) {
+      await processApi.executeSessionCommand(session.id, { command: initCommand }, 60);
+    }
+    onSessionReady?.(environment.session);
+    return processApi.executeSessionCommand(session.id, { command }, seconds);
+  }
+}

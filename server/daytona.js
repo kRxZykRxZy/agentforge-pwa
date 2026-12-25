@@ -3,7 +3,7 @@ import { buildWorkspaceImage, isMissingBashError, safeDaytonaDetail, WORKSPACE_S
 import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
 import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
-import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless } from './daytona-sandbox.js';
+import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless, ensureShellSession, executeSessionCommandWithRecovery } from './daytona-sandbox.js';
 
 // Daytona v0 (daytona.io / app.daytona.io) — NOT the v2 platform at
 // daytona.com. The configured DAYTONA_API_KEY is a daytona.io organization
@@ -253,22 +253,19 @@ export async function getConversationEnvironment(conversationId) {
         await ensureToolsInstalled(candidate);
         stage = 'connect_shell_session';
         // v0 sessions are addressed by a caller-chosen ID and keep shell
-        // state (cwd/env) between executeSessionCommand calls.
-        session = cached?.sandbox?.id === candidate.id ? cached.session : null;
-        const wantedSessionId = /^[A-Za-z0-9_-]{1,64}$/.test(row.daytona_session_id || '')
-          ? row.daytona_session_id : SESSION_ID;
-        if (!session) {
-          try {
-            await candidate.process.getSession(wantedSessionId);
-            session = { id: wantedSessionId };
-          } catch {
-            session = null;
-          }
-        }
-        if (!session) {
-          stage = 'create_shell_session';
-          await candidate.process.createSession(wantedSessionId);
-          session = { id: wantedSessionId };
+        // state (cwd/env) between executeSessionCommand calls. A cached
+        // or DB-stored ID can be stale (pause/restart/toolbox recycle),
+        // so always verify it and create the session before executing —
+        // never trust the cache blindly, or shell_exec dies with
+        // "session not found".
+        const wantedSessionId = /^[A-Za-z0-9_-]{1,64}$/.test(
+          (cached?.sandbox?.id === candidate.id ? cached.session?.id : null) || row.daytona_session_id || '')
+          ? ((cached?.sandbox?.id === candidate.id ? cached.session?.id : null) || row.daytona_session_id)
+          : SESSION_ID;
+        stage = 'create_shell_session';
+        const ensured = await ensureShellSession(candidate.process, wantedSessionId);
+        session = { id: ensured.id };
+        if (ensured.created) {
           await candidate.process.executeSessionCommand(session.id, {
             command: `cd ${WORKSPACE} && export HOME=/root`
           }, 60);
@@ -291,7 +288,7 @@ export async function getConversationEnvironment(conversationId) {
 
     stage = 'save_sandbox_reference';
     setConversationSandbox(conversationId, sandbox.id, session.id);
-    const environment = { sandbox, session };
+    const environment = { sandbox, session, conversationId };
     contexts.set(conversationId, environment);
     return environment;
   }); } catch (error) {
@@ -312,9 +309,22 @@ export async function runSandboxCommand(environment, command, {
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Command cancelled.');
   let result;
   try {
-    result = await environment.sandbox.process.executeSessionCommand(
-      environment.session.id, { command: source }, seconds
-    );
+    result = await executeSessionCommandWithRecovery(environment, source, seconds, {
+      initCommand: `cd ${WORKSPACE} && export HOME=/root`,
+      onStaleSession: (staleId) => {
+        console.warn('[Daytona] shell session not found; recreating it', { sessionId: staleId });
+        // Clear the stale stored ID before recreating so a crash here
+        // cannot resurrect it on the next attempt.
+        if (environment.conversationId) {
+          setConversationSandbox(environment.conversationId, environment.sandbox.id, null);
+        }
+      },
+      onSessionReady: (session) => {
+        if (environment.conversationId) {
+          setConversationSandbox(environment.conversationId, environment.sandbox.id, session.id);
+        }
+      }
+    });
   } catch (error) {
     if (/timeout/i.test(error?.message || '')) {
       return { exit_code: null, signal: null, stdout: '', stderr: '', duration_ms: Date.now() - startedAt, timed_out: true, output_truncated: false };

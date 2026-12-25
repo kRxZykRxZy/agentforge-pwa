@@ -140,3 +140,66 @@ test('creates with the base name when nothing exists', async () => {
   assert.equal(result.reused, false);
   assert.equal(result.name, BASE);
 });
+
+test('ensureShellSession creates a missing session before execute', async () => {
+  const { ensureShellSession } = await import('../server/daytona-sandbox.js');
+  const calls = [];
+  const processApi = {
+    async getSession(id) { calls.push(['get', id]); throw new Error('session not found'); },
+    async createSession(id) { calls.push(['create', id]); }
+  };
+  assert.deepEqual(await ensureShellSession(processApi, 'agentforge-shell'), { id: 'agentforge-shell', created: true });
+  assert.deepEqual(calls, [['get', 'agentforge-shell'], ['create', 'agentforge-shell']]);
+  const existing = {
+    async getSession() {},
+    async createSession() { throw new Error('must not create'); }
+  };
+  assert.deepEqual(await ensureShellSession(existing, 's1'), { id: 's1', created: false });
+});
+
+test('execute recreates a stale session, clears stale ID and retries once', async () => {
+  const { executeSessionCommandWithRecovery } = await import('../server/daytona-sandbox.js');
+  let exists = false;
+  const events = [];
+  const environment = {
+    sandbox: { id: 'sb-1', process: {
+      async getSession() { if (!exists) throw new Error('session not found'); },
+      async createSession(id) { events.push(['create', id]); exists = true; },
+      async executeSessionCommand(id, { command }) {
+        events.push(['exec', id, command]);
+        if (!exists) throw new Error('shell_exec: session not found');
+        return { exitCode: 0, stdout: 'ok' };
+      }
+    } },
+    session: { id: 'agentforge-shell' }
+  };
+  const result = await executeSessionCommandWithRecovery(environment, 'echo hi', 60, {
+    initCommand: 'cd /workspace',
+    onStaleSession: (id) => events.push(['clear-stale', id]),
+    onSessionReady: (session) => events.push(['persist', session.id])
+  });
+  assert.equal(result.stdout, 'ok');
+  assert.deepEqual(events, [
+    ['exec', 'agentforge-shell', 'echo hi'],
+    ['clear-stale', 'agentforge-shell'],
+    ['create', 'agentforge-shell'],
+    ['exec', 'agentforge-shell', 'cd /workspace'],
+    ['persist', 'agentforge-shell'],
+    ['exec', 'agentforge-shell', 'echo hi']
+  ]);
+});
+
+test('execute does not retry non-session errors', async () => {
+  const { executeSessionCommandWithRecovery, isSessionNotFoundError } = await import('../server/daytona-sandbox.js');
+  assert.equal(isSessionNotFoundError(new Error('session not found')), true);
+  assert.equal(isSessionNotFoundError(new Error('sandbox not found')), false);
+  let attempts = 0;
+  const environment = {
+    sandbox: { process: {
+      async executeSessionCommand() { attempts += 1; throw new Error('quota exceeded'); }
+    } },
+    session: { id: 's1' }
+  };
+  await assert.rejects(executeSessionCommandWithRecovery(environment, 'echo hi', 60), /quota exceeded/);
+  assert.equal(attempts, 1);
+});
