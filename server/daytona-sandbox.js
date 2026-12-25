@@ -233,22 +233,150 @@ export async function ensureShellSession(processApi, sessionId) {
 export async function executeSessionCommandWithRecovery(environment, command, seconds, {
   initCommand = null,
   onStaleSession = null,
-  onSessionReady = null
+  onSessionReady = null,
+  hardDeadlineMs = null,
+  signal = null,
+  onWedgedSession = null
 } = {}) {
   const processApi = environment.sandbox.process;
-  try {
-    return await processApi.executeSessionCommand(environment.session.id, { command }, seconds);
-  } catch (error) {
-    if (!isSessionNotFoundError(error)) throw error;
-    const staleId = environment.session.id;
-    onStaleSession?.(staleId);
-    environment.session = null;
-    const session = await ensureShellSession(processApi, staleId);
-    environment.session = { id: session.id };
-    if (initCommand) {
-      await processApi.executeSessionCommand(session.id, { command: initCommand }, 60);
+  const deadlineMs = hardDeadlineMs || (seconds + 20) * 1000;
+  const runOnce = async (sessionId) => {
+    const execute = Promise.resolve()
+      .then(() => processApi.executeSessionCommand(sessionId, { command }, seconds));
+    if (!signal) return withDeadline(execute, deadlineMs, 'Shell command');
+    if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Command cancelled.');
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error('Command cancelled.'));
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      return await withDeadline(Promise.race([execute, aborted]), deadlineMs, 'Shell command');
+    } finally {
+      signal.removeEventListener('abort', onAbort);
     }
-    onSessionReady?.(environment.session);
-    return processApi.executeSessionCommand(session.id, { command }, seconds);
+  };
+  try {
+    return await runOnce(environment.session.id);
+  } catch (error) {
+    if (isSessionNotFoundError(error)) {
+      const staleId = environment.session.id;
+      onStaleSession?.(staleId);
+      environment.session = null;
+      const session = await withDeadline(
+        ensureShellSession(processApi, staleId), 30000, 'Recreating shell session');
+      environment.session = { id: session.id };
+      if (initCommand) {
+        await withDeadline(
+          processApi.executeSessionCommand(session.id, { command: initCommand }, 60),
+          70000, 'Initialising shell session');
+      }
+      onSessionReady?.(environment.session);
+      return runOnce(session.id);
+    }
+    if (isCommandTimeoutError(error) || signal?.aborted) {
+      // The process may still be running inside the session and would
+      // block every later command. Kill/replace the session now; do
+      // NOT retry the command (it may have side effects / be a server).
+      const wedgedId = environment.session?.id || null;
+      onWedgedSession?.(wedgedId, error);
+      try {
+        await recoverWedgedSession(environment, { initCommand, onSessionReady });
+        error.sessionRecovered = true;
+      } catch (recoveryError) {
+        error.sessionRecovered = false;
+        error.recoveryError = recoveryError?.message || String(recoveryError);
+      }
+    }
+    throw error;
   }
+}
+
+// --- Wedged shell recovery ----------------------------------------------
+// A command that times out (or is aborted) may keep running inside the
+// single shared shell session: the SDK timeout only stops waiting for
+// it. Every later command then queues behind that process and also
+// times out, even though nothing useful is running — the shell looks
+// wedged. Recovery: hard client-side deadline on every execute, and on
+// timeout/abort delete the old session (bounded) and continue on a
+// brand-new unique session ID, so a delete that itself hangs cannot
+// block the next command.
+
+export class DaytonaDeadlineError extends Error {
+  constructor(label, ms) {
+    super(`${label} timed out after ${Math.round(ms / 1000)}s`);
+    this.name = 'DaytonaDeadlineError';
+    this.code = 'DAYTONA_DEADLINE';
+  }
+}
+
+export function isDeadlineError(error) {
+  return error?.code === 'DAYTONA_DEADLINE' || error?.name === 'DaytonaDeadlineError';
+}
+
+export function isCommandTimeoutError(error) {
+  return isDeadlineError(error) || /timeout|timed out/i.test(String(error?.message || ''));
+}
+
+/** Race a promise against a hard deadline; late settlement is ignored. */
+export function withDeadline(promise, ms, label = 'Daytona operation') {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new DaytonaDeadlineError(label, ms)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([Promise.resolve(promise), deadline])
+    .finally(() => clearTimeout(timer));
+}
+
+const commandQueues = new WeakMap();
+
+/**
+ * Serialize commands on one environment's shell session. A Daytona
+ * session is a single shell: parallel executeSessionCommand calls
+ * queue inside it and each burns its own timeout waiting. FIFO here
+ * means only the running command's timeout clock matters.
+ */
+export function enqueueSessionCommand(environment, task) {
+  const previous = commandQueues.get(environment) || Promise.resolve();
+  const current = previous.catch(() => undefined).then(task);
+  commandQueues.set(environment, current);
+  current.catch(() => undefined).finally(() => {
+    if (commandQueues.get(environment) === current) commandQueues.delete(environment);
+  });
+  return current;
+}
+
+/**
+ * Kill/replace a wedged session. Delete is best-effort and bounded;
+ * the replacement always uses a fresh unique ID so it works even if
+ * the old session/process is still hanging around.
+ */
+export async function recoverWedgedSession(environment, {
+  initCommand = null,
+  onSessionReady = null,
+  deleteTimeoutMs = 10000,
+  createTimeoutMs = 30000,
+  suffix = defaultSuffix
+} = {}) {
+  const processApi = environment.sandbox.process;
+  const oldId = environment.session?.id || null;
+  environment.session = null;
+  if (oldId && typeof processApi.deleteSession === 'function') {
+    await withDeadline(
+      Promise.resolve().then(() => processApi.deleteSession(oldId)),
+      deleteTimeoutMs, 'Deleting wedged shell session'
+    ).catch(() => undefined);
+  }
+  const newId = `agentforge-shell-${suffix()}`;
+  const session = await withDeadline(
+    ensureShellSession(processApi, newId), createTimeoutMs, 'Creating replacement shell session');
+  environment.session = { id: session.id };
+  if (initCommand) {
+    await withDeadline(
+      processApi.executeSessionCommand(session.id, { command: initCommand }, 60),
+      70000, 'Initialising replacement shell session');
+  }
+  onSessionReady?.(environment.session);
+  return environment.session;
 }

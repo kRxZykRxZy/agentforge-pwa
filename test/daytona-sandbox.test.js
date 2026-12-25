@@ -203,3 +203,67 @@ test('execute does not retry non-session errors', async () => {
   await assert.rejects(executeSessionCommandWithRecovery(environment, 'echo hi', 60), /quota exceeded/);
   assert.equal(attempts, 1);
 });
+
+test('wedged command times out, session is killed/recreated, next command works', async () => {
+  const { executeSessionCommandWithRecovery } = await import('../server/daytona-sandbox.js');
+  const calls = [];
+  const environment = {
+    sandbox: { id: 'sb-1', process: {
+      async getSession() {},
+      async createSession(id) { calls.push(['create', id]); },
+      async deleteSession(id) { calls.push(['delete', id]); },
+      async executeSessionCommand(id, { command }) {
+        calls.push(['exec', id, command]);
+        if (command === 'npm start') return new Promise(() => {}); // foreground server, never returns
+        return { exitCode: 0, stdout: 'ok' };
+      }
+    } },
+    session: { id: 'agentforge-shell' }
+  };
+  await assert.rejects(
+    executeSessionCommandWithRecovery(environment, 'npm start', 1, {
+      initCommand: 'cd /workspace', hardDeadlineMs: 50
+    }),
+    (error) => /timed out/i.test(error.message) && error.sessionRecovered === true
+  );
+  assert.notEqual(environment.session.id, 'agentforge-shell');
+  assert.ok(calls.some(([kind, id]) => kind === 'delete' && id === 'agentforge-shell'));
+  const next = await executeSessionCommandWithRecovery(environment, 'echo hi', 5, { hardDeadlineMs: 1000 });
+  assert.equal(next.stdout, 'ok');
+});
+
+test('abort kills and recreates the session instead of leaving it wedged', async () => {
+  const { executeSessionCommandWithRecovery } = await import('../server/daytona-sandbox.js');
+  const controller = new AbortController();
+  const environment = {
+    sandbox: { process: {
+      async getSession() {},
+      async createSession() {},
+      async deleteSession() {},
+      async executeSessionCommand(id, { command }) {
+        if (command === 'sleep 999') return new Promise(() => {});
+        return { exitCode: 0, stdout: 'ok' };
+      }
+    } },
+    session: { id: 'agentforge-shell' }
+  };
+  const pending = executeSessionCommandWithRecovery(environment, 'sleep 999', 60, {
+    signal: controller.signal, hardDeadlineMs: 5000
+  });
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(pending, (error) => error.sessionRecovered === true);
+  assert.notEqual(environment.session.id, 'agentforge-shell');
+});
+
+test('session commands are serialized FIFO on one environment', async () => {
+  const { enqueueSessionCommand } = await import('../server/daytona-sandbox.js');
+  const environment = {};
+  const order = [];
+  const slow = enqueueSessionCommand(environment, async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    order.push('slow');
+  });
+  const fast = enqueueSessionCommand(environment, async () => { order.push('fast'); });
+  await Promise.all([slow, fast]);
+  assert.deepEqual(order, ['slow', 'fast']);
+});

@@ -3,7 +3,7 @@ import { buildWorkspaceImage, isMissingBashError, safeDaytonaDetail, WORKSPACE_S
 import path from 'node:path';
 import { db, setConversationSandbox } from './db.js';
 import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
-import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless, ensureShellSession, executeSessionCommandWithRecovery } from './daytona-sandbox.js';
+import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless, ensureShellSession, executeSessionCommandWithRecovery, withDeadline, enqueueSessionCommand, isCommandTimeoutError } from './daytona-sandbox.js';
 
 // Daytona v0 (daytona.io / app.daytona.io) — NOT the v2 platform at
 // daytona.com. The configured DAYTONA_API_KEY is a daytona.io organization
@@ -248,9 +248,14 @@ export async function getConversationEnvironment(conversationId) {
       prepare: async (candidate) => {
         session = null;
         stage = 'start_sandbox';
-        await ensureSandboxReady(candidate);
+        await withDeadline(ensureSandboxReady(candidate), 330000, 'Starting Daytona sandbox');
         stage = 'install_workspace_tools';
-        await ensureToolsInstalled(candidate);
+        // Skip the setup probe for a sandbox already prepared by this
+        // process: it is an extra toolbox call that can queue behind a
+        // wedged shell and hang the whole turn before any tool runs.
+        if (cached?.sandbox?.id !== candidate.id || !cached?.prepared) {
+          await withDeadline(ensureToolsInstalled(candidate), 150000, 'Preparing Daytona workspace');
+        }
         stage = 'connect_shell_session';
         // v0 sessions are addressed by a caller-chosen ID and keep shell
         // state (cwd/env) between executeSessionCommand calls. A cached
@@ -263,12 +268,12 @@ export async function getConversationEnvironment(conversationId) {
           ? ((cached?.sandbox?.id === candidate.id ? cached.session?.id : null) || row.daytona_session_id)
           : SESSION_ID;
         stage = 'create_shell_session';
-        const ensured = await ensureShellSession(candidate.process, wantedSessionId);
+        const ensured = await withDeadline(ensureShellSession(candidate.process, wantedSessionId), 30000, 'Connecting shell session');
         session = { id: ensured.id };
         if (ensured.created) {
-          await candidate.process.executeSessionCommand(session.id, {
+          await withDeadline(candidate.process.executeSessionCommand(session.id, {
             command: `cd ${WORKSPACE} && export HOME=/root`
-          }, 60);
+          }, 60), 70000, 'Initialising shell session');
         }
       },
       replace: async (broken, excludeIds) => {
@@ -288,7 +293,7 @@ export async function getConversationEnvironment(conversationId) {
 
     stage = 'save_sandbox_reference';
     setConversationSandbox(conversationId, sandbox.id, session.id);
-    const environment = { sandbox, session, conversationId };
+    const environment = { sandbox, session, conversationId, prepared: true };
     contexts.set(conversationId, environment);
     return environment;
   }); } catch (error) {
@@ -296,7 +301,12 @@ export async function getConversationEnvironment(conversationId) {
   }
 }
 
-export async function runSandboxCommand(environment, command, {
+export async function runSandboxCommand(environment, command, options = {}) {
+  // One shell session = one command at a time (see enqueueSessionCommand).
+  return enqueueSessionCommand(environment, () => runSandboxCommandNow(environment, command, options));
+}
+
+async function runSandboxCommandNow(environment, command, {
   cwd,
   timeoutMs = 120000,
   signal,
@@ -308,8 +318,24 @@ export async function runSandboxCommand(environment, command, {
   const seconds = Math.max(1, Math.ceil(Number(timeoutMs) / 1000));
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Command cancelled.');
   let result;
+  const heartbeat = setInterval(() => {
+    console.warn('[Daytona] shell command still running', {
+      conversationId: environment.conversationId || null,
+      sessionId: environment.session?.id || null,
+      elapsedMs: Date.now() - startedAt,
+      timeoutMs
+    });
+  }, 30000);
+  heartbeat.unref?.();
   try {
     result = await executeSessionCommandWithRecovery(environment, source, seconds, {
+      signal,
+      hardDeadlineMs: Number(timeoutMs) + 20000,
+      onWedgedSession: (wedgedId) => {
+        console.warn('[Daytona] shell session wedged/timed out; killing and recreating it', {
+          conversationId: environment.conversationId || null, sessionId: wedgedId
+        });
+      },
       initCommand: `cd ${WORKSPACE} && export HOME=/root`,
       onStaleSession: (staleId) => {
         console.warn('[Daytona] shell session not found; recreating it', { sessionId: staleId });
@@ -326,10 +352,18 @@ export async function runSandboxCommand(environment, command, {
       }
     });
   } catch (error) {
-    if (/timeout/i.test(error?.message || '')) {
-      return { exit_code: null, signal: null, stdout: '', stderr: '', duration_ms: Date.now() - startedAt, timed_out: true, output_truncated: false };
+    if (isCommandTimeoutError(error)) {
+      return {
+        exit_code: null, signal: null, stdout: '',
+        stderr: 'Command timed out and its shell session was killed and recreated, so later commands are not blocked. ' +
+          'For servers/tunnels, start them in the background (nohup ... > /tmp/app.log 2>&1 &) instead of running them in the foreground.',
+        duration_ms: Date.now() - startedAt, timed_out: true,
+        session_recovered: Boolean(error.sessionRecovered), output_truncated: false
+      };
     }
     throw error;
+  } finally {
+    clearInterval(heartbeat);
   }
   const stdout = result.stdout ?? result.output ?? '';
   const stderr = result.stderr || '';
@@ -447,7 +481,7 @@ export async function terminateConversationCommands(conversationId) {
   const environment = contexts.get(conversationId);
   if (!environment) return;
   try {
-    await environment.sandbox.process.deleteSession(environment.session.id);
+    await withDeadline(environment.sandbox.process.deleteSession(environment.session.id), 15000, 'Terminating shell session');
   } catch (error) {
     console.warn('Could not terminate Daytona shell processes:', error?.message || error);
   }
