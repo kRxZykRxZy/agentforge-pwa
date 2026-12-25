@@ -33,7 +33,7 @@ type LiveEvent = {
   reason?: string; message?: string; remaining_seconds?: number; prompt?: string; [key: string]: unknown;
 };
 type TreeEntry = { name: string; path: string; type: 'directory' | 'file'; size?: number; children?: TreeEntry[] };
-type Conversation = { id: string; mode: Mode; title: string; updated_at: string; last_message?: string | null };
+type Conversation = { id: string; mode: Mode; title: string; updated_at: string; last_message?: string | null; last_message_id?: string | null; last_message_seq?: number | null; last_read_at?: string | null; last_read_message_id?: string | null; last_read_seq?: number | null; unread_count?: number };
 type ContextUsage = { estimatedTokens: number; thresholdTokens: number; percent: number; compacted: boolean; messages: number; lastPromptTokens?: number | null; cachedShare?: number | null;
   usage?: { calls: number; promptTokens: number; completionTokens: number; cachedTokens: number; costUsd: number; cachedShare: number | null; byModel: Record<string, { calls: number; promptTokens: number; completionTokens: number; cachedTokens: number; costUsd: number }> } };
 type SandboxResources = { state: string; resources: { cpuLoadPercent: number; ramUsedMb: number; ramTotalMb: number; ramPercent: number; diskUsedMb: number; diskTotalMb: number; diskPercent: number } | null };
@@ -183,7 +183,6 @@ function App() {
   const [integrationOutput, setIntegrationOutput] = useState(''); const [integrationBusy, setIntegrationBusy] = useState(false);
   const [integrationTarget, setIntegrationTarget] = useState(''); const [integrationEnvName, setIntegrationEnvName] = useState(''); const [integrationEnvValue, setIntegrationEnvValue] = useState('');
   const [deleteModal, setDeleteModal] = useState<{ title: string; body: string; confirmLabel: string; action: () => Promise<void> } | null>(null);
-  const [lastSeen, setLastSeen] = useState<Record<string, string>>(() => { try { return JSON.parse(localStorage.getItem('agentforge:lastSeen') || '{}'); } catch { return {}; } });
   const streamRef = useRef<WebSocket | null>(null);
   const conversationIdRef = useRef<string | null>(null);
   conversationIdRef.current = conversationId;
@@ -217,10 +216,17 @@ function App() {
     }
   }, []);
 
+  const markSeen = useCallback((id: string) => {
+    setConversations(old => old.map(item => item.id === id ? { ...item, unread_count: 0, last_read_message_id: item.last_message_id || item.last_read_message_id, last_read_seq: item.last_message_seq || item.last_read_seq } : item));
+    jsonFetch<{ read: { last_read_at: string; last_read_message_id: string | null; last_read_seq: number; unread_count: number } }>(`/api/conversations/${id}/read`, { method: 'POST' })
+      .then(({ read }) => setConversations(old => old.map(item => item.id === id ? { ...item, ...read } : item)))
+      .catch(() => undefined);
+  }, []);
   const loadMessages = useCallback(async (id: string) => {
     const result = await jsonFetch<{ messages: Message[] }>(`/api/conversations/${id}/messages`);
     setMessages(result.messages.filter(message => (message.role === 'user' || message.role === 'assistant') && message.content.trim().length > 0));
-  }, []);
+    if (conversationIdRef.current === id) markSeen(id);
+  }, [markSeen]);
 
   const loadRuns = useCallback(async () => {
     const result = await jsonFetch<{ runs: Run[] }>('/api/runs');
@@ -230,7 +236,7 @@ function App() {
 
   const loadConversations = useCallback(async () => {
     const result = await jsonFetch<{ conversations: Conversation[] }>('/api/conversations');
-    setConversations(result.conversations);
+    setConversations(result.conversations.map(item => item.id === conversationIdRef.current ? { ...item, unread_count: 0 } : item));
   }, []);
 
   const loadContextUsage = useCallback(async (id: string | null) => {
@@ -516,11 +522,6 @@ function App() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages, streamingText, events.length]);
 
-  const markSeen = (id: string) => setLastSeen(old => {
-    const next = { ...old, [id]: new Date().toISOString() };
-    localStorage.setItem('agentforge:lastSeen', JSON.stringify(next));
-    return next;
-  });
   const toggleFavourite = (id: string) => setFavourites(old => {
     const next = old.includes(id) ? old.filter(item => item !== id) : [...old, id];
     localStorage.setItem('agentforge:favourites', JSON.stringify(next));
@@ -772,7 +773,8 @@ function App() {
         <div className="wa-chat-list">
           {visibleConversations.map(conversation => {
             const running = isConversationRunning(conversation.id);
-            const unread = conversation.id !== conversationId && (!lastSeen[conversation.id] || new Date(conversation.updated_at) > new Date(lastSeen[conversation.id]));
+            const unreadCount = conversation.id === conversationId ? 0 : Number(conversation.unread_count || 0);
+            const unread = unreadCount > 0;
             const favourite = favourites.includes(conversation.id);
             return (
               <div key={conversation.id} className={`wa-chat-row ${conversationId === conversation.id ? 'active' : ''}`}>
@@ -785,7 +787,7 @@ function App() {
                     <span className="wa-chat-top"><strong>{conversation.title || 'New chat'}</strong><time className={unread || running ? 'wa-time-green' : ''}>{fmtChatTime(conversation.updated_at)}</time></span>
                     <span className="wa-chat-bottom">
                       <span className={`wa-preview ${running ? 'wa-typing' : ''}`}>{running ? 'is working…' : previewText(conversation.last_message) || (conversation.mode === 'persistent' ? 'Persistent agent' : conversation.mode === 'agent' ? 'Agent workspace' : 'Chat')}</span>
-                      {unread && !running && <span className="wa-unread">1</span>}
+                      {unread && !running && <span className="wa-unread">{unreadCount > 99 ? '99+' : unreadCount}</span>}
                     </span>
                   </span>
                 </button>

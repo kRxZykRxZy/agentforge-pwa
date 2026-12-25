@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   db, createConversation, appendMessage, getMessages, createRun, getRun,
-  listConversations, listRuns, emitEvent, listEvents, onRunEvent, onRunMessage, getActiveRunForConversation,
+  listConversations, markConversationRead, listRuns, emitEvent, listEvents, onRunEvent, onRunMessage, getActiveRunForConversation,
   getActivePersistentRuns
 } from './db.js';
 import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults, freeInferenceQueueStats } from './agent.js';
@@ -233,6 +233,12 @@ app.delete('/api/environments/:id', async (req, res) => {
   }
 });
 app.get('/api/runs', (_req, res) => res.json({ runs: listRuns(50) }));
+
+app.post('/api/conversations/:id/read', (req, res) => {
+  const read = markConversationRead(req.params.id);
+  if (!read) return res.status(404).json({ error: 'Conversation not found.' });
+  res.json({ read });
+});
 
 app.get('/api/conversations/:id/messages', (req, res) => {
   const exists = db.prepare('SELECT id FROM conversations WHERE id = ?').get(req.params.id);

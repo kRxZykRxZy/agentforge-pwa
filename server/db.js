@@ -105,6 +105,9 @@ for (const [name, type] of [['reasoning_level', 'TEXT'], ['plan_mode', 'INTEGER 
 const conversationColumns = new Set(db.prepare('PRAGMA table_info(conversations)').all().map((column) => column.name));
 if (!conversationColumns.has('daytona_sandbox_id')) db.exec('ALTER TABLE conversations ADD COLUMN daytona_sandbox_id TEXT');
 if (!conversationColumns.has('daytona_session_id')) db.exec('ALTER TABLE conversations ADD COLUMN daytona_session_id TEXT');
+if (!conversationColumns.has('last_read_at')) db.exec('ALTER TABLE conversations ADD COLUMN last_read_at TEXT');
+if (!conversationColumns.has('last_read_message_id')) db.exec('ALTER TABLE conversations ADD COLUMN last_read_message_id TEXT');
+if (!conversationColumns.has('last_read_seq')) db.exec('ALTER TABLE conversations ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0');
 
 const now = () => new Date().toISOString();
 export const createId = () => crypto.randomUUID();
@@ -209,9 +212,31 @@ export function listEvents(runId, after = 0, limit = 500) {
     .all(runId, after, limit).map((row) => ({ ...row, data: JSON.parse(row.data_json) }));
 }
 
+export function markConversationRead(conversationId) {
+  const latest = db.prepare(`SELECT rowid AS seq, id, created_at FROM messages
+    WHERE conversation_id = ? AND role IN ('user','assistant') AND TRIM(content) <> ''
+    ORDER BY rowid DESC LIMIT 1`).get(conversationId);
+  const readAt = latest?.created_at || now();
+  const result = db.prepare(`UPDATE conversations
+    SET last_read_at = ?, last_read_message_id = ?, last_read_seq = MAX(COALESCE(last_read_seq, 0), ?)
+    WHERE id = ?`).run(readAt, latest?.id || null, latest?.seq || 0, conversationId);
+  if (!result.changes) return null;
+  return db.prepare(`SELECT id, last_read_at, last_read_message_id, last_read_seq,
+    (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = conversations.id
+      AND m.role = 'assistant' AND TRIM(m.content) <> '' AND m.rowid > COALESCE(conversations.last_read_seq, 0)) AS unread_count
+    FROM conversations WHERE id = ?`).get(conversationId);
+}
+
 export function listConversations(limit = 30) {
-  return db.prepare(`SELECT c.*, (SELECT content FROM messages m WHERE m.conversation_id = c.id AND m.role IN ('user','assistant')
-    ORDER BY m.rowid DESC LIMIT 1) AS last_message
+  return db.prepare(`SELECT c.*,
+    (SELECT content FROM messages m WHERE m.conversation_id = c.id AND m.role IN ('user','assistant')
+      ORDER BY m.rowid DESC LIMIT 1) AS last_message,
+    (SELECT id FROM messages m WHERE m.conversation_id = c.id AND m.role IN ('user','assistant')
+      ORDER BY m.rowid DESC LIMIT 1) AS last_message_id,
+    (SELECT rowid FROM messages m WHERE m.conversation_id = c.id AND m.role IN ('user','assistant')
+      ORDER BY m.rowid DESC LIMIT 1) AS last_message_seq,
+    (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id
+      AND m.role = 'assistant' AND TRIM(m.content) <> '' AND m.rowid > COALESCE(c.last_read_seq, 0)) AS unread_count
     FROM conversations c ORDER BY c.updated_at DESC LIMIT ?`).all(limit);
 }
 
