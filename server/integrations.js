@@ -24,6 +24,7 @@ export function saveEncryptedSecret(name,value){
   name=String(name||'').trim().toUpperCase();
   if(!validSecretName(name)) throw new Error('Secret name must be UPPER_SNAKE_CASE.');
   if(!String(value||'')) throw new Error('Secret value is required.');
+  if(/(_TOKEN|_API_KEY)$/.test(name)) value=cleanToken(value);
   const e=encryptSecret(value), now=new Date().toISOString();
   db.prepare(`INSERT INTO encrypted_secrets(name,ciphertext,iv,tag,updated_at) VALUES(?,?,?,?,?)
     ON CONFLICT(name) DO UPDATE SET ciphertext=excluded.ciphertext,iv=excluded.iv,tag=excluded.tag,updated_at=excluded.updated_at`)
@@ -48,7 +49,13 @@ export function integrationSecretStatus(){
   for(const name of saved.keys()) if(!known.has(name)) known.set(name,name);
   return [...known].map(([name,label])=>({name,label,configured:Boolean(process.env[name]),source:saved.has(name)?'encrypted':process.env[name]?'environment':null,updatedAt:saved.get(name)||null,masked:process.env[name]?'••••••••':null}));
 }
-const need=(name)=>{const v=process.env[name];if(!v)throw new Error(`${name} is not configured. Add it in Tools > Secrets.`);return v;};
+export function cleanToken(value){
+  let v=String(value||'').trim();
+  if((v.startsWith('"')&&v.endsWith('"'))||(v.startsWith("'")&&v.endsWith("'"))) v=v.slice(1,-1).trim();
+  v=v.replace(/^Bearer\s+/i,'').replace(/\s+/g,'');
+  return v;
+}
+const need=(name)=>{const v=cleanToken(process.env[name]);if(!v)throw new Error(`${name} is not configured. Add it in Tools > Secrets.`);return v;};
 async function api(url,{method='GET',headers={},body,signal}={}){
   const res=await fetch(url,{method,headers:{accept:'application/json',...(body!==undefined?{'content-type':'application/json'}:{}),...headers},body:body!==undefined?JSON.stringify(body):undefined,signal:signal||AbortSignal.timeout(30000)});
   const text=await res.text(); let data; try{data=text?JSON.parse(text):null;}catch{data=text.slice(0,20000);}
@@ -78,21 +85,39 @@ export async function integrationAction(provider,action,p={},signal){
     else throw new Error('Unknown Supabase action: '+action);
   } else if(provider==='cloudflare'){
     const h={authorization:`Bearer ${need('CLOUDFLARE_API_TOKEN')}`}, base='https://api.cloudflare.com/client/v4';
-    const acct=p.account_id||process.env.CLOUDFLARE_ACCOUNT_ID, proj=p.project||p.project_name;
-    if(action==='test') out=await api(`${base}/user/tokens/verify`,{headers:h,signal});
+    const proj=p.project||p.project_name;
+    let acct=cleanToken(p.account_id||process.env.CLOUDFLARE_ACCOUNT_ID||'');
+    if(['undefined','null'].includes(acct)) acct='';
+    const resolveAccount=async()=>{
+      if(acct) return acct;
+      const accounts=await api(`${base}/accounts`,{headers:h,signal});
+      const list=accounts.result||[];
+      const picked=list.find(a=>a.name===p.account_name)||list[0];
+      if(!picked?.id) throw new Error('Cloudflare token verified but no account is visible to it. Add CLOUDFLARE_ACCOUNT_ID in Tools > Secrets.');
+      acct=picked.id; process.env.CLOUDFLARE_ACCOUNT_ID=acct;
+      return acct;
+    };
+    if(action==='test'){
+      const verify=await api(`${base}/user/tokens/verify`,{headers:h,signal});
+      let account_id=null, accounts=[];
+      try{ const r=await api(`${base}/accounts`,{headers:h,signal}); accounts=(r.result||[]).map(a=>({id:a.id,name:a.name})); account_id=accounts[0]?.id||null; if(account_id&&!process.env.CLOUDFLARE_ACCOUNT_ID) process.env.CLOUDFLARE_ACCOUNT_ID=account_id; }catch(e){ accounts=[]; }
+      out={...verify,account_id:account_id||acct||null,accounts};
+    }
     else if(action==='list_accounts') out=await api(`${base}/accounts`,{headers:h,signal});
-    else if(action==='list_projects') out=await api(`${base}/accounts/${enc(acct)}/pages/projects`,{headers:h,signal});
-    else if(action==='get_project') out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}`,{headers:h,signal});
-    else if(action==='list_deployments') out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}/deployments`,{headers:h,signal});
-    else if(action==='deploy') out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}/deployments`,{method:'POST',headers:h,body:{branch:p.branch||'main'},signal});
-    else if(action==='logs') out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}/deployments/${enc(p.deployment_id)}/history/logs`,{headers:h,signal});
+    else if(action==='create_project'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects`,{method:'POST',headers:h,body:{name:proj,production_branch:p.production_branch||p.branch||'main'},signal}); }
+    else if(action==='list_projects'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects`,{headers:h,signal});}
+    else if(action==='get_project'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}`,{headers:h,signal});}
+    else if(action==='list_deployments'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}/deployments`,{headers:h,signal});}
+    else if(action==='deploy'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}/deployments`,{method:'POST',headers:h,body:{branch:p.branch||'main'},signal});}
+    else if(action==='logs'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}/deployments/${enc(p.deployment_id)}/history/logs`,{headers:h,signal});}
     else if(action==='set_env'){
+      await resolveAccount();
       const cur=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}`,{headers:h,signal});
       const cfg=cur.result?.deployment_configs||{}; const env=p.environment||'production';
       cfg[env]=cfg[env]||{}; cfg[env].env_vars={...(cfg[env].env_vars||{}),[p.name]:{value:p.value}};
       out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}`,{method:'PATCH',headers:h,body:{deployment_configs:cfg},signal});
     }
-    else if(action==='list_env'){const cur=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}`,{headers:h,signal});out=Object.fromEntries(Object.entries(cur.result?.deployment_configs||{}).map(([e,c])=>[e,Object.keys(c.env_vars||{})]));}
+    else if(action==='list_env'){await resolveAccount();const cur=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}`,{headers:h,signal});out=Object.fromEntries(Object.entries(cur.result?.deployment_configs||{}).map(([e,c])=>[e,Object.keys(c.env_vars||{})]));}
     else throw new Error('Unknown Cloudflare action: '+action);
   } else if(provider==='render'){
     const h={authorization:`Bearer ${need('RENDER_API_KEY')}`}, base='https://api.render.com/v1', svc=p.service_id;
@@ -108,7 +133,18 @@ export async function integrationAction(provider,action,p={},signal){
   } else if(provider==='github'){
     const h={authorization:`Bearer ${need('GITHUB_TOKEN')}`,'x-github-api-version':'2022-11-28'}, base='https://api.github.com';
     const repo=p.repo||''; const [owner,name]=repo.split('/');
-    if(action==='test') out=await api(`${base}/user`,{headers:h,signal});
+    if(action==='create_repo'){
+      const repoName=String(p.name||name||'').trim();
+      if(!/^[A-Za-z0-9._-]{1,100}$/.test(repoName)) throw new Error('create_repo needs params.name (letters, numbers, . _ -).');
+      try{
+        out=await api(`${base}/user/repos`,{method:'POST',headers:h,body:{name:repoName,description:p.description||'',private:Boolean(p.private),auto_init:Boolean(p.auto_init),homepage:p.homepage||undefined},signal});
+      }catch(e){
+        if(!/422|already exists/i.test(e.message)) throw e;
+        const me=await api(`${base}/user`,{headers:h,signal});
+        out={...(await api(`${base}/repos/${enc(me.login)}/${enc(repoName)}`,{headers:h,signal})),already_existed:true};
+      }
+    }
+    else if(action==='test') out=await api(`${base}/user`,{headers:h,signal});
     else if(action==='list_repos') out=await api(`${base}/user/repos?per_page=100&sort=updated`,{headers:h,signal});
     else if(action==='get_repo') out=await api(`${base}/repos/${enc(owner)}/${enc(name)}`,{headers:h,signal});
     else if(action==='list_prs') out=await api(`${base}/repos/${enc(owner)}/${enc(name)}/pulls?state=${enc(p.state||'open')}&per_page=50`,{headers:h,signal});

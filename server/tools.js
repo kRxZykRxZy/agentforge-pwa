@@ -267,9 +267,9 @@ export const TOOL_DEFINITIONS = [
     }
   }
   ,{type:'function',function:{name:'supabase_api',description:'Supabase Management API: test/list_projects/get_project/list_functions/list_secrets/set_secret/delete_secret/logs. Params: project_ref,name,value.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
-  {type:'function',function:{name:'cloudflare_pages_api',description:'Cloudflare Pages API: test/list_accounts/list_projects/get_project/list_deployments/deploy/logs/list_env/set_env. Params: account_id,project,deployment_id,branch,name,value,environment.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
+  {type:'function',function:{name:'cloudflare_pages_api',description:'Cloudflare Pages API: test/list_accounts/list_projects/create_project/get_project/list_deployments/deploy/logs/list_env/set_env. account_id auto-resolved from token if unset. Params: account_id,project,deployment_id,branch,production_branch,name,value,environment.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
   {type:'function',function:{name:'render_api',description:'Render API: test/list_services/get_service/list_deploys/deploy/logs/list_env/set_env/delete_env. Params: service_id,name,value.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
-  {type:'function',function:{name:'github_api',description:'GitHub API: test/list_repos/get_repo/list_prs/create_pr/list_ci/rerun_ci/logs. Params: repo owner/name,title,head,base,body,run_id.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}}
+  {type:'function',function:{name:'github_api',description:'GitHub API: test/create_repo/list_repos/get_repo/list_prs/create_pr/list_ci/rerun_ci/logs. create_repo params: name,description,private,auto_init. Other params: repo owner/name,title,head,base,body,run_id.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}}
 
 ];
 
