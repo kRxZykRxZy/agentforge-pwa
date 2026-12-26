@@ -6,7 +6,8 @@ import {
   readWorkspaceFile,
   writeWorkspaceFile,
   listWorkspaceFiles,
-  searchWorkspaceFiles
+  searchWorkspaceFiles,
+  shellQuote
 } from './daytona.js';
 
 const execFileAsync = promisify(execFile);
@@ -91,10 +92,44 @@ export async function searchWeb(query, maxResults, signal, runner = execFileAsyn
     }))
   };
 }
-import { integrationAction } from './integrations.js';
+import { integrationAction, cleanToken } from './integrations.js';
 import { applyUnifiedDiff } from './edit-file.js';
 import { addMemory, listMemory, readMemory, searchMemory } from './memory.js';
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+
+// Dedicated credential-isolated ship tools. The agent never sees saved
+// tokens: the server injects them into a one-command subshell (masked in
+// all output, see daytona.js) and the stored git remote stays token-free.
+export function parseRepoSlug(repo) {
+  const m = String(repo || '').trim().match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/);
+  if (!m) throw new Error('repo must be owner/name.');
+  return { owner: m[1], name: m[2] };
+}
+export function buildGithubPushCommand({ owner, name, branch = 'main', commitMessage = 'AgentForge update', force = false }) {
+  const cleanUrl = `https://github.com/${owner}/${name}.git`;
+  const pushUrl = `https://x-access-token:$GITHUB_TOKEN@github.com/${owner}/${name}.git`;
+  return [
+    'set -e',
+    'git init -q -b ' + shellQuote(branch) + ' 2>/dev/null || git init -q',
+    'git config user.email "agentforge@localhost"; git config user.name "AgentForge"',
+    'git add -A',
+    `git diff --cached --quiet || git commit -q -m ${shellQuote(commitMessage)}`,
+    `git remote remove origin 2>/dev/null || true; git remote add origin ${shellQuote(cleanUrl)}`,
+    `git push ${force ? '--force ' : ''}${shellQuote(pushUrl)} HEAD:${shellQuote(branch)}`,
+    'git rev-parse --short HEAD; git status --short --branch'
+  ].join(' && ');
+}
+export function buildCloudflareDeployCommand({ project, directory = 'dist', branch = 'main' }) {
+  if (!/^[a-z0-9][a-z0-9-]{0,57}$/.test(String(project || ''))) throw new Error('project must be a Cloudflare Pages project name (lowercase, hyphens).');
+  const dir = String(directory || 'dist').replace(/^\/workspace\/?/, '') || '.';
+  if (dir.includes('..')) throw new Error('directory must stay inside the workspace.');
+  return `npx -y wrangler@4 pages deploy ${shellQuote(dir)} --project-name ${shellQuote(project)} --branch ${shellQuote(branch)} --commit-dirty=true`;
+}
+const needSecret = (name) => {
+  const v = cleanToken(process.env[name]);
+  if (!v) throw new Error(`${name} is not configured. Add it in Tools > Secrets.`);
+  return v;
+};
 
 export const TOOL_DEFINITIONS = [
   {
@@ -269,7 +304,9 @@ export const TOOL_DEFINITIONS = [
   ,{type:'function',function:{name:'supabase_api',description:'Supabase Management API: test/list_projects/get_project/list_functions/list_secrets/set_secret/delete_secret/logs. Params: project_ref,name,value.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
   {type:'function',function:{name:'cloudflare_pages_api',description:'Cloudflare Pages API: test/list_accounts/list_projects/create_project/get_project/list_deployments/deploy/logs/list_env/set_env. account_id auto-resolved from token if unset. Params: account_id,project,deployment_id,branch,production_branch,name,value,environment.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
   {type:'function',function:{name:'render_api',description:'Render API: test/list_services/get_service/list_deploys/deploy/logs/list_env/set_env/delete_env. Params: service_id,name,value.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
-  {type:'function',function:{name:'github_api',description:'GitHub API: test/create_repo/list_repos/get_repo/list_prs/create_pr/list_ci/rerun_ci/logs. create_repo params: name,description,private,auto_init. Other params: repo owner/name,title,head,base,body,run_id.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}}
+  {type:'function',function:{name:'github_api',description:'GitHub API: test/create_repo/list_repos/get_repo/list_prs/create_pr/list_ci/rerun_ci/logs. create_repo params: name,description,private,auto_init. Other params: repo owner/name,title,head,base,body,run_id.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
+  {type:'function',function:{name:'github_push',description:'Commit the sandbox workspace (or cwd) and push to GitHub using the saved GITHUB_TOKEN server-side. The token is injected only for this command, masked in output, and never stored in the git remote. Creates the repo first if create_repo is true. Use this instead of shell git push (shell has no credentials).',parameters:obj({repo:{type:'string',description:'owner/name'},cwd:{type:'string'},branch:{type:'string'},commit_message:{type:'string'},create_repo:{type:'boolean'},private:{type:'boolean'},force:{type:'boolean'}},['repo'])}},
+  {type:'function',function:{name:'cloudflare_deploy',description:'Deploy a built directory to Cloudflare Pages with wrangler using saved CLOUDFLARE_API_TOKEN/ACCOUNT_ID server-side (injected only for this command, masked in output). Creates the Pages project if missing. Use instead of shell wrangler (shell has no credentials). Returns the deployment URL from wrangler output.',parameters:obj({project:{type:'string'},directory:{type:'string',description:'Built output dir relative to cwd, default dist'},cwd:{type:'string'},branch:{type:'string'}},['project'])}}
 
 ];
 
@@ -352,6 +389,30 @@ export async function executeTool(name, args, signal, onOutput, environment) {
     case 'cloudflare_pages_api': return integrationAction('cloudflare',args.action,args.params||{},signal);
     case 'render_api': return integrationAction('render',args.action,args.params||{},signal);
     case 'github_api': return integrationAction('github',args.action,args.params||{},signal);
+    case 'github_push': {
+      const { owner, name } = parseRepoSlug(args.repo);
+      const token = needSecret('GITHUB_TOKEN');
+      let repoInfo = null;
+      if (args.create_repo) repoInfo = await integrationAction('github', 'create_repo', { name, private: Boolean(args.private) }, signal);
+      const branch = /^[A-Za-z0-9._/-]+$/.test(String(args.branch || 'main')) ? String(args.branch || 'main') : 'main';
+      const result = await runSandboxCommand(environment,
+        buildGithubPushCommand({ owner, name, branch, commitMessage: String(args.commit_message || 'AgentForge update').slice(0, 200), force: Boolean(args.force) }),
+        { cwd: args.cwd, timeoutMs: 300000, signal, onOutput, secrets: { GITHUB_TOKEN: token } });
+      return { repo: `${owner}/${name}`, url: repoInfo?.html_url || `https://github.com/${owner}/${name}`, branch, ...result };
+    }
+    case 'cloudflare_deploy': {
+      const token = needSecret('CLOUDFLARE_API_TOKEN');
+      const test = await integrationAction('cloudflare', 'test', {}, signal);
+      const accountId = cleanToken(process.env.CLOUDFLARE_ACCOUNT_ID) || test?.account_id;
+      if (!accountId) throw new Error('Cloudflare account could not be resolved from the saved token.');
+      try { await integrationAction('cloudflare', 'create_project', { project: args.project, branch: args.branch || 'main' }, signal); }
+      catch (e) { if (!/already exists|8000002|409/i.test(e.message)) throw e; }
+      const result = await runSandboxCommand(environment,
+        buildCloudflareDeployCommand({ project: args.project, directory: args.directory || 'dist', branch: args.branch || 'main' }),
+        { cwd: args.cwd, timeoutMs: 600000, signal, onOutput, secrets: { CLOUDFLARE_API_TOKEN: token, CLOUDFLARE_ACCOUNT_ID: accountId } });
+      const url = `${result.stdout}\n${result.stderr}`.match(/https:\/\/[a-z0-9.-]+\.pages\.dev\S*/i)?.[0] || `https://${args.project}.pages.dev`;
+      return { project: args.project, url, ...result };
+    }
     case 'spawn_subagent':
       throw new Error('Subagents must be started by the parent agent orchestrator.');
     default:

@@ -66,6 +66,7 @@ WORKING RULES
 - Prefer complete, maintainable implementations over placeholders. Add or update documentation when useful.
 - Use JSON arguments that conform exactly to each tool schema. Never wrap arguments in markdown fences.
 - Keep tool calls purposeful. Never expose secrets, tokens, environment variables or credential files in responses.
+- Saved GitHub/Cloudflare credentials are NOT in the sandbox shell. To push use github_push (create_repo:true for a new repo); to deploy use cloudflare_deploy. Never ask for tokens or try shell git push/wrangler with credentials.
 - Ask for clarification only when an essential decision cannot be safely inferred. Otherwise make a reasonable engineering choice and state it.
 - When the task is complete, summarise what changed, files touched, tests run and remaining caveats.`;
 

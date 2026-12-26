@@ -155,6 +155,28 @@ async function withConversationLock(conversationId, callback) {
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
+export { shellQuote };
+
+// Server-side credential injection: secrets exist only inside a subshell
+// for one command, never persist in the shell session, and every value
+// (plus its URL-encoded form) is masked from streamed/final output.
+export function maskSecretValues(text, secrets = {}) {
+  let out = String(text ?? '');
+  for (const value of Object.values(secrets)) {
+    const v = String(value || '');
+    if (v.length < 4) continue;
+    out = out.split(v).join('••••••••');
+    const encoded = encodeURIComponent(v);
+    if (encoded !== v) out = out.split(encoded).join('••••••••');
+  }
+  return out;
+}
+export function buildSecretCommand(command, secrets = {}) {
+  const entries = Object.entries(secrets).filter(([k, v]) => /^[A-Z][A-Z0-9_]*$/.test(k) && String(v || ''));
+  if (!entries.length) return String(command);
+  const exports = entries.map(([k, v]) => `export ${k}=${shellQuote(v)}`).join('; ');
+  return `( ${exports}; ${command} )`;
+}
 
 function safeWorkspacePath(input = '.') {
   const resolved = path.resolve(WORKSPACE, String(input || '.'));
@@ -401,11 +423,16 @@ async function runSandboxCommandNow(environment, command, {
   timeoutMs = 120000,
   signal,
   onOutput,
+  secrets = {},
   _ipRetried = false
 } = {}) {
   const startedAt = Date.now();
   const workingDirectory = cwd ? safeWorkspacePath(cwd) : null;
-  const source = workingDirectory ? `cd ${shellQuote(workingDirectory)} && ${command}` : String(command);
+  const inner = workingDirectory ? `cd ${shellQuote(workingDirectory)} && ${command}` : String(command);
+  const source = buildSecretCommand(inner, secrets);
+  const maskedOnOutput = onOutput && Object.keys(secrets).length
+    ? (chunk) => onOutput({ ...chunk, text: maskSecretValues(chunk.text, secrets) })
+    : onOutput;
   const seconds = Math.max(1, Math.ceil(Number(timeoutMs) / 1000));
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Command cancelled.');
   let result;
@@ -462,7 +489,7 @@ async function runSandboxCommandNow(environment, command, {
           }
         }
       });
-      return runSandboxCommandNow(environment, command, { cwd, timeoutMs, signal, onOutput, _ipRetried: true });
+      return runSandboxCommandNow(environment, command, { cwd, timeoutMs, signal, onOutput, secrets, _ipRetried: true });
     }
     if (isCommandTimeoutError(error)) {
       return {
@@ -473,14 +500,15 @@ async function runSandboxCommandNow(environment, command, {
         session_recovered: Boolean(error.sessionRecovered), output_truncated: false
       };
     }
+    if (Object.keys(secrets).length && error instanceof Error) error.message = maskSecretValues(error.message, secrets);
     throw error;
   } finally {
     clearInterval(heartbeat);
   }
-  const stdout = result.stdout ?? result.output ?? '';
-  const stderr = result.stderr || '';
-  if (stdout) onOutput?.({ stream: 'stdout', text: stdout });
-  if (stderr) onOutput?.({ stream: 'stderr', text: stderr });
+  const stdout = maskSecretValues(result.stdout ?? result.output ?? '', secrets);
+  const stderr = maskSecretValues(result.stderr || '', secrets);
+  if (stdout) maskedOnOutput?.({ stream: 'stdout', text: stdout });
+  if (stderr) maskedOnOutput?.({ stream: 'stderr', text: stderr });
   return {
     exit_code: result.exitCode ?? null,
     signal: null,
