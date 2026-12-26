@@ -1,6 +1,3 @@
-import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import {
   runSandboxCommand,
   readWorkspaceFile,
@@ -10,8 +7,9 @@ import {
   shellQuote
 } from './daytona.js';
 
-const execFileAsync = promisify(execFile);
-export const SEARCH_WEB_SCRIPT = fileURLToPath(new URL('./search_web.py', import.meta.url));
+// Kept for tests/back-compat; search now runs over fetch (DuckDuckGo HTML)
+// so it works on Cloudflare Workers where there is no Python/subprocess.
+export const SEARCH_WEB_SCRIPT = 'search_web.py';
 
 const HTTP_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 AgentForge/1.0';
 
@@ -75,22 +73,77 @@ export async function httpGet(rawUrl, signal, fetchImpl = fetch) {
   throw new Error(`HTTP request failed for ${target.href} after 3 attempts: ${detail || 'fetch failed'}`, { cause: lastError });
 }
 
-export async function searchWeb(query, maxResults, signal, runner = execFileAsync) {
-  const { stdout } = await runner('python3', [SEARCH_WEB_SCRIPT, query, String(maxResults)], {
-    timeout: 30000,
-    maxBuffer: 1024 * 1024,
-    signal
-  });
-  const results = JSON.parse(stdout || '[]');
-  return {
-    query,
-    results: results.map(item => ({
-      title: item.title || '',
-      url: /^https?:\/\//.test(item.href || item.url || '') ? (item.href || item.url) : (item.href || item.url ? `https://search.yahoo.com${item.href || item.url}` : ''),
-      snippet: item.body || item.snippet || '',
-      date: item.date || null
-    }))
-  };
+const decodeEntities = (text) => String(text || '')
+  .replace(/<[^>]+>/g, ' ')
+  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'").replace(/&nbsp;/g, ' ')
+  .replace(/\s+/g, ' ').trim();
+
+export function parseDuckDuckGoHtml(html, maxResults = 5) {
+  const results = [];
+  const linkRe = /<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+  const snippetRe = /<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;
+  const snippets = [...String(html).matchAll(snippetRe)].map((m) => decodeEntities(m[1]));
+  let match;
+  while ((match = linkRe.exec(String(html))) && results.length < maxResults) {
+    let url = match[1].replace(/&amp;/g, '&');
+    try {
+      const parsed = new URL(url, 'https://duckduckgo.com');
+      url = parsed.searchParams.get('uddg') || parsed.href;
+    } catch { /* keep raw */ }
+    results.push({
+      title: decodeEntities(match[2]),
+      url,
+      snippet: snippets[results.length] || '',
+      date: null
+    });
+  }
+  return results;
+}
+
+export async function searchWeb(query, maxResults, signal, runner = null, fetchImpl = fetch) {
+  // Test/back-compat path: an injected runner returns DDGS JSON on stdout.
+  if (runner) {
+    const { stdout } = await runner('python3', [SEARCH_WEB_SCRIPT, query, String(maxResults)], {
+      timeout: 30000, maxBuffer: 1024 * 1024, signal
+    });
+    const results = JSON.parse(stdout || '[]');
+    return {
+      query,
+      results: results.map(item => ({
+        title: item.title || '',
+        url: /^https?:\/\//.test(item.href || item.url || '') ? (item.href || item.url) : (item.href || item.url ? `https://search.yahoo.com${item.href || item.url}` : ''),
+        snippet: item.body || item.snippet || '',
+        date: item.date || null
+      }))
+    };
+  }
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const timeout = AbortSignal.timeout(20000);
+      const response = await fetchImpl('https://html.duckduckgo.com/html/', {
+        method: 'POST',
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        headers: {
+          'User-Agent': HTTP_USER_AGENT,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'text/html',
+          'Accept-Language': 'en-GB,en;q=0.9'
+        },
+        body: new URLSearchParams({ q: query, kl: 'uk-en' }).toString()
+      });
+      if (!response.ok) throw new Error(`Search failed (HTTP ${response.status})`);
+      const results = parseDuckDuckGoHtml(await response.text(), maxResults);
+      if (results.length) return { query, results };
+      throw new Error('Search returned no results.');
+    } catch (error) {
+      lastError = error;
+      if (signal?.aborted) throw error;
+      if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 500 * attempt));
+    }
+  }
+  throw lastError || new Error('Search failed.');
 }
 import { integrationAction, cleanToken } from './integrations.js';
 import { applyUnifiedDiff } from './edit-file.js';
@@ -321,7 +374,7 @@ export function toolCatalog() {
 
 export function secretStatus(env = process.env) {
   return [
-    ['FREEINFERENCE_API_KEY','FreeInference'],['DAYTONA_API_KEY','Daytona'],['APP_PASSWORD','Workspace password'],
+    ['FREEINFERENCE_API_KEY','FreeInference'],['FREEINFERENCE_API_KEY_2','FreeInference account 2'],['DAYTONA_API_KEY','Daytona'],['APP_PASSWORD','Workspace password'],
     ['SESSION_SECRET','Session secret'],['SUPABASE_STATE_ENDPOINT','Supabase state'],['AGENTFORGE_INTERNAL_KEY','Internal key'],
     ['GITHUB_TOKEN','GitHub token'],['SUPABASE_ACCESS_TOKEN','Supabase'],['CLOUDFLARE_API_TOKEN','Cloudflare'],['CLOUDFLARE_ACCOUNT_ID','Cloudflare account'],['RENDER_API_KEY','Render']
   ].map(([name,label]) => ({ name, label, configured: Boolean(env[name]) }));

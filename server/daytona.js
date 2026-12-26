@@ -1,6 +1,25 @@
 import { Daytona } from '@daytona/sdk';
 import { buildWorkspaceImage, isMissingBashError, safeDaytonaDetail, WORKSPACE_SETUP_COMMAND } from './daytona-image.js';
-import path from 'node:path';
+// POSIX path helpers (sandbox paths are always Linux); avoids node:path
+// so this module bundles for Cloudflare Workers.
+const path = {
+  sep: '/',
+  resolve(base, input) {
+    const parts = (String(input).startsWith('/') ? String(input) : `${base}/${input}`).split('/');
+    const out = [];
+    for (const part of parts) {
+      if (!part || part === '.') continue;
+      if (part === '..') out.pop(); else out.push(part);
+    }
+    return '/' + out.join('/');
+  },
+  relative(from, to) {
+    return String(to).startsWith(from + '/') ? String(to).slice(from.length + 1) : (String(to) === from ? '' : String(to));
+  },
+  basename(p) { return String(p).split('/').filter(Boolean).pop() || ''; },
+  dirname(p) { const i = String(p).lastIndexOf('/'); return i <= 0 ? '/' : String(p).slice(0, i); },
+  posix: { dirname(p) { const i = String(p).lastIndexOf('/'); return i < 0 ? '.' : (String(p).slice(0, i) || '/'); } }
+};
 import { db, setConversationSandbox } from './db.js';
 import { normalizeDaytonaApiKey, daytonaErrorStatus, isDaytonaAccessError, isDaytonaAuthError } from './daytona-auth.js';
 import { getOrCreateConversationSandbox, isUsableSandboxState, prepareSandboxReplacingBashless, ensureShellSession, executeSessionCommandWithRecovery, withDeadline, enqueueSessionCommand, isCommandTimeoutError, isContainerIpError, recoverWedgedSession, assertSandboxLimit, sandboxLimitInfo, sandboxLimitFromEnv, deleteSandboxCompletely, SandboxLimitError, createSandboxActivityTracker, sandboxPauseBlockReason, SANDBOX_PAUSE_BLOCKING_RUN_STATUSES } from './daytona-sandbox.js';

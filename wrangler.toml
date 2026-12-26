@@ -1,0 +1,36 @@
+name = "agentforge-pwa"
+main = "worker/index.js"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+[[durable_objects.bindings]]
+name = "AGENTFORGE"
+class_name = "AgentForge"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AgentForge"]
+
+[observability]
+enabled = true
+
+# Non-secret defaults (secrets are set with `wrangler secret put`):
+# FREEINFERENCE_API_KEY, FREEINFERENCE_API_KEY_2, DAYTONA_API_KEY, APP_PASSWORD, SESSION_SECRET,
+# SUPABASE_STATE_ENDPOINT, AGENTFORGE_INTERNAL_KEY, GITHUB_TOKEN,
+# CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, SUPABASE_ACCESS_TOKEN,
+# SUPABASE_PROJECT_REF, RENDER_API_KEY
+[vars]
+FREEINFERENCE_BASE_URL = "https://freeinference.org/v1"
+DEFAULT_CHAT_MODEL = "glm-5.3-flash"
+DEFAULT_AGENT_MODEL = "deepseek-v4-flash"
+PERSISTENT_EXECUTOR_MODEL = "deepseek-v4-flash"
+PERSISTENT_REVIEWER_MODEL = "glm-5.3-flash"
+CONTEXT_COMPACTION_TOKENS = "350000"
+PERSISTENT_MAX_HOURS = "24"
+DAYTONA_MAX_SANDBOXES = "3"

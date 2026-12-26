@@ -11,7 +11,9 @@
     "start": "node server/index.js",
     "test": "node --test",
     "check": "npm run typecheck && npm run test && npm run build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "cf:deploy": "npm run build && node scripts/embed-assets.mjs && wrangler deploy",
+    "cf:dev": "npm run build && node scripts/embed-assets.mjs && wrangler dev"
   },
   "dependencies": {
     "better-sqlite3": "^12.2.0",

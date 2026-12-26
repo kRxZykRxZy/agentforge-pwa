@@ -1,0 +1,572 @@
+// AgentForge HTTP API as a fetch handler (Cloudflare Workers / Durable
+// Object). Mirrors server/index.js routes exactly so the existing PWA UI
+// works unchanged; the Node/Express host remains for local/Render use.
+import {
+  db, createConversation, appendMessage, getMessages, createRun, getRun,
+  listConversations, markConversationRead, listRuns, emitEvent, onRunEvent, onRunMessage,
+  getActiveRunForConversation, getActivePersistentRuns
+} from '../server/db.js';
+import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults, freeInferenceQueueStats } from '../server/agent.js';
+import { compactionThresholdTokens } from '../server/context.js';
+import { aggregateUsage } from '../server/features.js';
+import {
+  getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile,
+  pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment,
+  checkDaytonaAuth, getSandboxResources, runSandboxCommand, startIdleAutoPause
+} from '../server/daytona.js';
+import { toolCatalog } from '../server/tools.js';
+import { normalizeMcpServer, publicMcpServer, testMcpServer } from '../server/mcp.js';
+import { integrationSecretStatus, saveEncryptedSecret, deleteEncryptedSecret, loadEncryptedSecrets, integrationAction } from '../server/integrations.js';
+import { addMemory, listMemory, readMemory, searchMemory, updateMemory, deleteMemory } from '../server/memory.js';
+import { supabaseStateReady } from '../server/persistence.js';
+
+loadEncryptedSecrets();
+
+const maxHours = (() => {
+  const configured = Number(process.env.PERSISTENT_MAX_HOURS ?? 24);
+  return Number.isFinite(configured) ? Math.max(1, Math.min(24, Math.floor(configured))) : 24;
+})();
+const appPassword = () => process.env.APP_PASSWORD || '';
+const sessionSecret = () => process.env.SESSION_SECRET || process.env.AGENTFORGE_INTERNAL_KEY || 'agentforge-dev-secret';
+
+const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), {
+  status,
+  headers: {
+    'content-type': 'application/json',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'strict-origin-when-cross-origin',
+    'x-frame-options': 'DENY',
+    ...headers
+  }
+});
+const err = (message, status = 400, extra = {}) => json({ error: message, ...extra }, status);
+
+// HS256 JWT via WebCrypto (same format jsonwebtoken issued on Node).
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64urlDecode = (text) => Uint8Array.from(
+  atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+async function hmacKey() {
+  return crypto.subtle.importKey('raw', new TextEncoder().encode(sessionSecret()),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+async function issueSession() {
+  const header = b64url(new TextEncoder().encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
+  const now = Math.floor(Date.now() / 1000);
+  const payload = b64url(new TextEncoder().encode(JSON.stringify(
+    { sub: 'agentforge-workspace', iat: now, exp: now + 7 * 24 * 3600 })));
+  const signature = await crypto.subtle.sign('HMAC', await hmacKey(),
+    new TextEncoder().encode(`${header}.${payload}`));
+  return `${header}.${payload}.${b64url(signature)}`;
+}
+async function verifySession(token) {
+  if (!token) return false;
+  const parts = String(token).split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const valid = await crypto.subtle.verify('HMAC', await hmacKey(),
+      b64urlDecode(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+    if (!valid) return false;
+    const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1])));
+    return !payload.exp || payload.exp > Math.floor(Date.now() / 1000);
+  } catch { return false; }
+}
+function sessionCookie(request) {
+  const cookie = request.headers.get('cookie') || '';
+  const part = cookie.split(';').map((p) => p.trim()).find((p) => p.startsWith('agentforge_session='));
+  return part ? decodeURIComponent(part.slice('agentforge_session='.length)) : '';
+}
+async function isAuthenticated(request) {
+  if (!appPassword()) return true;
+  return verifySession(sessionCookie(request));
+}
+function safeEqual(a, b) {
+  const left = new TextEncoder().encode(String(a));
+  const right = new TextEncoder().encode(String(b));
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) diff |= left[i] ^ right[i];
+  return diff === 0;
+}
+
+// Login rate limit (per-isolate; the DO is a single instance).
+const loginAttempts = new Map();
+function loginLimited(ip) {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip) || { count: 0, reset: now + 15 * 60 * 1000 };
+  if (now > entry.reset) { entry.count = 0; entry.reset = now + 15 * 60 * 1000; }
+  entry.count += 1;
+  loginAttempts.set(ip, entry);
+  return entry.count > 10;
+}
+
+async function readBody(request) {
+  const text = await request.text();
+  if (text.length > 2 * 1024 * 1024) throw new Error('Request body too large.');
+  if (!text) return {};
+  try { return JSON.parse(text); } catch { throw new Error('Invalid JSON body.'); }
+}
+
+async function deleteConversation(id) {
+  const conversation = db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+  if (!conversation) return false;
+  const active = db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND status IN ('running', 'queued') LIMIT 1").get(id);
+  if (active) throw new Error('Stop the active run before deleting this chat.');
+  if (conversation.daytona_sandbox_id) {
+    await deleteManagedEnvironment(conversation.daytona_sandbox_id).catch((error) => {
+      console.warn('Could not delete sandbox for deleted chat:', error?.message || error);
+    });
+  }
+  db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+  return true;
+}
+
+async function withWorkspace(conversationId, callback) {
+  if (!conversationId) throw new Error('Select an Agent or Persistent conversation to open its workspace.');
+  const environment = await getConversationEnvironment(String(conversationId));
+  try {
+    return await callback(environment);
+  } finally {
+    await pauseConversationSandboxIfIdle(String(conversationId)).catch((error) => {
+      console.warn('Could not pause idle Daytona workspace:', error?.message || error);
+    });
+  }
+}
+
+export function bootBackground() {
+  restartPersistentRuns(getActivePersistentRuns);
+  startIdleAutoPause();
+}
+
+// Watchdog invoked from the DO alarm: resume persistent runs whose
+// background task was evicted with the isolate, expire past-deadline runs.
+export function watchdog() {
+  const active = getActivePersistentRuns();
+  for (const run of active) {
+    if (run.status === 'running' || run.status === 'queued') startBackgroundRun(run.id);
+  }
+  return active.length;
+}
+
+export async function handleRequest(request, ctx = {}) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method;
+  const seg = path.split('/').filter(Boolean); // ['api', ...]
+
+  try {
+    // Public endpoints
+    if (path === '/api/health') {
+      return json({
+        ok: true, service: 'agentforge', host: 'cloudflare-workers',
+        daytona: process.env.DAYTONA_API_KEY ? 'configured' : 'missing',
+        database: 'online', supabaseState: supabaseStateReady() ? 'configured' : 'missing'
+      });
+    }
+    if (path === '/api/status') {
+      const daytonaAuth = await checkDaytonaAuth();
+      return json({
+        requiresAuth: Boolean(appPassword()),
+        authenticated: await isAuthenticated(request),
+        apiKeyReady: freeInferenceAccountStatus().configured > 0,
+        accounts: freeInferenceAccountStatus(),
+        daytonaReady: daytonaAuth.authenticated,
+        daytonaAuth,
+        freeInferenceQueue: freeInferenceQueueStats(),
+        providerBaseUrl: process.env.FREEINFERENCE_BASE_URL || 'https://freeinference.org/v1',
+        defaults,
+        maxPersistentHours: maxHours,
+        workspace: '/workspace',
+        host: 'cloudflare-workers',
+        supabaseState: supabaseStateReady()
+      });
+    }
+    if (path === '/api/auth/login' && method === 'POST') {
+      if (loginLimited(request.headers.get('cf-connecting-ip') || 'unknown')) {
+        return err('Too many login attempts. Try again later.', 429);
+      }
+      if (!appPassword()) return json({ ok: true, authRequired: false });
+      const body = await readBody(request);
+      if (!safeEqual(body?.password || '', appPassword())) return err('Incorrect password.', 401);
+      const token = await issueSession();
+      const secure = url.protocol === 'https:';
+      return json({ ok: true, authRequired: true }, 200, {
+        'set-cookie': `agentforge_session=${encodeURIComponent(token)}; HttpOnly; ${secure ? 'Secure; ' : ''}SameSite=Strict; Path=/; Max-Age=${7 * 24 * 3600}`
+      });
+    }
+    if (path === '/api/auth/logout' && method === 'POST') {
+      return json({ ok: true }, 200, {
+        'set-cookie': 'agentforge_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'
+      });
+    }
+
+    if (!(await isAuthenticated(request))) {
+      return err('Authentication required.', 401, { auth_required: true });
+    }
+
+    const body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) ? await readBody(request).catch((e) => { throw e; }) : {};
+
+    if (path === '/api/models') {
+      try {
+        return json({ models: await fetchProviderModels(), source: 'FreeInference /v1/models' });
+      } catch (error) {
+        return err(error instanceof Error ? error.message : 'Could not retrieve model catalogue.', 502);
+      }
+    }
+    if (path === '/api/conversations' && method === 'GET') {
+      return json({ conversations: listConversations(50) });
+    }
+    if (path === '/api/conversations' && method === 'POST') {
+      const mode = ['chat', 'agent', 'persistent'].includes(body?.mode) ? body.mode : 'agent';
+      const empty = db.prepare(`SELECT c.* FROM conversations c WHERE c.mode = ?
+        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id)
+        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id = c.id)
+        ORDER BY c.updated_at DESC LIMIT 1`).get(mode);
+      if (empty) return json({ conversation: empty, reused: true });
+      return json({ conversation: createConversation(mode) }, 201);
+    }
+    if (path === '/api/conversations' && method === 'DELETE') {
+      const rows = db.prepare('SELECT id FROM conversations').all();
+      let deleted = 0; const skipped = [];
+      for (const row of rows) {
+        try { if (await deleteConversation(row.id)) deleted += 1; }
+        catch { skipped.push(row.id); }
+      }
+      return json({ deleted, skipped: skipped.length });
+    }
+
+    // /api/conversations/:id[/...]
+    if (seg[0] === 'api' && seg[1] === 'conversations' && seg[2]) {
+      const id = decodeURIComponent(seg[2]);
+      const sub = seg[3];
+      if (!sub && method === 'DELETE') {
+        try {
+          if (!(await deleteConversation(id))) return err('Conversation not found.', 404);
+          return json({ deleted: true, conversationId: id });
+        } catch (error) { return err(error.message, 400); }
+      }
+      if (sub === 'read' && method === 'POST') {
+        const read = markConversationRead(id);
+        if (!read) return err('Conversation not found.', 404);
+        return json({ read });
+      }
+      if (sub === 'messages' && method === 'GET') {
+        const exists = db.prepare('SELECT id FROM conversations WHERE id = ?').get(id);
+        if (!exists) return err('Conversation not found.', 404);
+        return json({ messages: getMessages(id, 120).map(({ id: mid, role, content, metadata, created_at }) => ({ id: mid, role, content, metadata, created_at })) });
+      }
+      if (sub === 'context' && method === 'GET') {
+        const conversation = db.prepare('SELECT id, mode FROM conversations WHERE id = ?').get(id);
+        if (!conversation) return err('Conversation not found.', 404);
+        const compaction = db.prepare('SELECT summary, through_seq FROM context_compactions WHERE conversation_id = ?').get(id);
+        const afterSeq = compaction?.through_seq || 0;
+        const row = db.prepare(`SELECT COUNT(*) AS messages,
+            COALESCE(SUM(LENGTH(content) + COALESCE(LENGTH(metadata_json), 0)), 0) AS chars
+          FROM messages WHERE conversation_id = ? AND rowid > ?`).get(id, afterSeq);
+        const summaryTokens = compaction ? Math.ceil(compaction.summary.length / 4) : 0;
+        const estimatedTokens = summaryTokens + Math.ceil((row.chars || 0) / 4) + (row.messages || 0) * 4;
+        const thresholdTokens = compactionThresholdTokens();
+        const usageRow = db.prepare(`SELECT e.data_json FROM events e
+          JOIN runs r ON r.id = e.run_id
+          WHERE r.conversation_id = ? AND e.type = 'model_usage'
+          ORDER BY e.id DESC LIMIT 1`).get(id);
+        let lastUsage = null;
+        try { lastUsage = usageRow ? JSON.parse(usageRow.data_json) : null; } catch { lastUsage = null; }
+        const usageEvents = db.prepare(`SELECT e.data_json FROM events e
+          JOIN runs r ON r.id = e.run_id
+          WHERE r.conversation_id = ? AND e.type = 'model_usage'
+          ORDER BY e.id DESC LIMIT 5000`).all(id)
+          .map((item) => { try { return JSON.parse(item.data_json); } catch { return {}; } });
+        return json({
+          usage: aggregateUsage(usageEvents),
+          conversationId: conversation.id,
+          estimatedTokens,
+          thresholdTokens,
+          percent: Math.min(100, Math.round((estimatedTokens / thresholdTokens) * 1000) / 10),
+          compacted: Boolean(compaction),
+          messages: row.messages || 0,
+          lastPromptTokens: lastUsage?.prompt_tokens ?? null,
+          cachedShare: lastUsage?.cached_share ?? null
+        });
+      }
+      if (sub === 'resources' && method === 'GET') {
+        const exists = db.prepare('SELECT id FROM conversations WHERE id = ?').get(id);
+        if (!exists) return err('Conversation not found.', 404);
+        try { return json(await getSandboxResources(id)); }
+        catch (error) { return err(error.message, 502); }
+      }
+      if (sub === 'follow-up' && method === 'POST') {
+        const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+        if (!prompt) return err('Follow-up prompt is required.');
+        if (prompt.length > 20000) return err('Follow-up is too long.', 413);
+        const active = getActiveRunForConversation(id);
+        if (!active) return err('No active persistent run is attached to this conversation. Start a new Agent or Persistent run instead.', 409);
+        appendMessage({ conversationId: id, runId: active.id, role: 'user', content: prompt });
+        emitEvent(active.id, 'follow_up', { prompt });
+        return json({ ok: true, runId: active.id, queued: true });
+      }
+    }
+
+    if (path === '/api/environments' && method === 'GET') {
+      try { return json(await listManagedEnvironments()); }
+      catch (error) { return err(error.message, 502); }
+    }
+    if (seg[0] === 'api' && seg[1] === 'environments' && seg[2] && method === 'DELETE') {
+      try { return json(await deleteManagedEnvironment(decodeURIComponent(seg[2]))); }
+      catch (error) { return err(error.message, error?.statusCode || 400, { code: error?.code || null }); }
+    }
+
+    if (path === '/api/runs' && method === 'GET') return json({ runs: listRuns(50) });
+    if (path === '/api/runs' && method === 'POST') {
+      const mode = ['chat', 'agent', 'persistent'].includes(body?.mode) ? body.mode : 'agent';
+      const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+      if (!prompt) return err('Enter a prompt to start.');
+      if (mode !== 'chat' && !process.env.DAYTONA_API_KEY) return err('DAYTONA_API_KEY is not configured on the backend.', 503);
+      if (prompt.length > 30000) return err('Prompt exceeds 30,000 characters.', 413);
+      let conversation = null;
+      if (body?.conversationId) {
+        conversation = db.prepare('SELECT * FROM conversations WHERE id = ?').get(String(body.conversationId)) || null;
+      }
+      if (!conversation) conversation = createConversation(mode, prompt.slice(0, 90));
+      else {
+        const active = db.prepare("SELECT id, mode, status FROM runs WHERE conversation_id = ? AND status IN ('running', 'queued', 'paused') ORDER BY created_at DESC LIMIT 1").get(conversation.id);
+        if (active) return err('This conversation already has an active run. Wait for it to finish or stop it before starting another.', 409);
+        db.prepare('UPDATE conversations SET mode = ?, updated_at = ? WHERE id = ?').run(mode, new Date().toISOString(), conversation.id);
+      }
+      const rawDuration = body?.durationHours;
+      const parsedDuration = rawDuration === undefined || rawDuration === null || rawDuration === '' ? 3 : Number(rawDuration);
+      const requestedHours = Number.isFinite(parsedDuration) ? parsedDuration : 3;
+      const durationHours = mode === 'persistent' ? Math.round(Math.max(0.25, Math.min(maxHours, 24, requestedHours)) * 100) / 100 : null;
+      const defaultModel = mode === 'chat' ? defaults.chat : mode === 'persistent' ? defaults.persistentExecutor : defaults.agent;
+      const executorModel = String(body?.model || body?.executorModel || defaultModel).trim();
+      const reviewerModel = String(body?.reviewerModel || defaults.persistentReviewer).trim();
+      if (!executorModel || executorModel.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(executorModel)) return err('Invalid model ID.');
+      if (!reviewerModel || reviewerModel.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(reviewerModel)) return err('Invalid reviewer model ID.');
+      const reasoningLevel = ['low', 'medium', 'high'].includes(body?.reasoningLevel) ? body.reasoningLevel : null;
+      const run = createRun({
+        conversationId: conversation.id, mode, prompt, executorModel,
+        reviewerModel: mode === 'persistent' ? reviewerModel : null,
+        durationHours, reasoningLevel,
+        planMode: Boolean(body?.planMode) && mode !== 'chat'
+      });
+      appendMessage({ conversationId: conversation.id, runId: run.id, role: 'user', content: prompt });
+      emitEvent(run.id, 'queued', { mode, model: executorModel, reviewer_model: mode === 'persistent' ? reviewerModel : null });
+      // Keep the DO alive for the background run; the alarm watchdog
+      // resumes persistent runs if the isolate is evicted.
+      ctx.waitUntil?.(Promise.resolve().then(() => startBackgroundRun(run.id)));
+      ctx.scheduleAlarm?.();
+      return json({ runId: run.id, conversationId: conversation.id, run }, 202);
+    }
+
+    if (seg[0] === 'api' && seg[1] === 'runs' && seg[2]) {
+      const runId = decodeURIComponent(seg[2]);
+      const sub = seg[3];
+      if (!sub && method === 'GET') {
+        const run = getRun(runId);
+        if (!run) return err('Run not found.', 404);
+        return json({ run });
+      }
+      if (sub === 'action' && method === 'POST') {
+        try {
+          const run = await controlRun(runId, body?.action);
+          ctx.scheduleAlarm?.();
+          return json({ run });
+        } catch (error) { return err(error.message, 400); }
+      }
+      if (sub === 'events' && seg[4] === 'history' && method === 'GET') {
+        const run = getRun(runId);
+        if (!run) return err('Run not found.', 404);
+        const rows = db.prepare('SELECT * FROM events WHERE run_id = ? ORDER BY id DESC LIMIT 400').all(run.id).reverse();
+        const events = rows.map(({ id, type, data_json, created_at }) => ({ event_id: id, type, ...JSON.parse(data_json), created_at }));
+        return json({ events, lastEventId: rows.length ? rows[rows.length - 1].id : 0 });
+      }
+      if (sub === 'events' && method === 'GET') {
+        const run = getRun(runId);
+        if (!run) return err('Run not found.', 404);
+        const requestedAfter = Number(request.headers.get('last-event-id') || url.searchParams.get('after') || 0);
+        let lastId = Number.isFinite(requestedAfter) ? Math.max(0, requestedAfter) : 0;
+        const encoder = new TextEncoder();
+        let timer = null;
+        const stream = new ReadableStream({
+          start(controller) {
+            const writeEvents = () => {
+              try {
+                const events = db.prepare('SELECT * FROM events WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT 200').all(run.id, lastId);
+                for (const event of events) {
+                  lastId = event.id;
+                  controller.enqueue(encoder.encode(`id: ${event.id}\ndata: ${JSON.stringify({ event_id: event.id, type: event.type, ...JSON.parse(event.data_json), created_at: event.created_at })}\n\n`));
+                }
+                if (!events.length) controller.enqueue(encoder.encode(': keep-alive\n\n'));
+              } catch { clearInterval(timer); }
+            };
+            writeEvents();
+            timer = setInterval(writeEvents, 700);
+          },
+          cancel() { clearInterval(timer); }
+        });
+        return new Response(stream, {
+          headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform' }
+        });
+      }
+    }
+
+    if (path === '/api/workspace/tree' && method === 'GET') {
+      try {
+        const data = await withWorkspace(url.searchParams.get('conversationId'), (environment) =>
+          listWorkspaceFiles(environment, url.searchParams.get('path') || '.', url.searchParams.get('depth') || 4));
+        return json(data);
+      } catch (error) { return err(error.message, 400); }
+    }
+    if (path === '/api/workspace/file' && method === 'GET') {
+      try {
+        const data = await withWorkspace(url.searchParams.get('conversationId'), (environment) =>
+          readWorkspaceFile(environment, url.searchParams.get('path') || ''));
+        return json(data);
+      } catch (error) { return err(error.message, 400); }
+    }
+    if (path === '/api/workspace/file' && method === 'PUT') {
+      try {
+        const data = await withWorkspace(body?.conversationId, (environment) =>
+          writeWorkspaceFile(environment, body?.path || '', body?.content || ''));
+        return json(data);
+      } catch (error) { return err(error.message, 400); }
+    }
+    if (path === '/api/workspace/terminal' && method === 'POST') {
+      const command = String(body?.command || '').trim();
+      if (!command) return err('Command is required.');
+      if (command.length > 4000) return err('Command is too long.', 413);
+      try {
+        const data = await withWorkspace(body?.conversationId, (environment) =>
+          runSandboxCommand(environment, command, { cwd: body?.cwd || undefined, timeoutMs: Math.min(120000, Math.max(1000, Number(body?.timeoutMs) || 60000)) }));
+        return json(data);
+      } catch (error) { return err(error.message, 400); }
+    }
+
+    if (path === '/api/mcp-servers' && method === 'GET') {
+      return json({ servers: db.prepare('SELECT * FROM mcp_servers ORDER BY created_at DESC').all().map(publicMcpServer) });
+    }
+    if (path === '/api/mcp-servers' && method === 'POST') {
+      try {
+        const data = normalizeMcpServer(body);
+        const id = crypto.randomUUID();
+        const now = new Date().toISOString();
+        db.prepare('INSERT INTO mcp_servers (id,name,url,headers_json,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
+          .run(id, data.name, data.url, JSON.stringify(data.headers), data.enabled, now, now);
+        return json({ server: publicMcpServer(db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(id)) }, 201);
+      } catch (e) { return err(e.message, 400); }
+    }
+    if (seg[0] === 'api' && seg[1] === 'mcp-servers' && seg[2]) {
+      const id = decodeURIComponent(seg[2]);
+      const row = db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(id);
+      if (seg[3] === 'test' && method === 'POST') {
+        if (!row) return err('MCP server not found.', 404);
+        try {
+          const result = await testMcpServer({ url: row.url, headers: JSON.parse(row.headers_json || '{}') });
+          db.prepare('UPDATE mcp_servers SET last_status=?,last_tools_json=?,last_tested_at=?,updated_at=? WHERE id=?')
+            .run('connected', JSON.stringify(result.tools), new Date().toISOString(), new Date().toISOString(), row.id);
+          return json(result);
+        } catch (e) {
+          db.prepare('UPDATE mcp_servers SET last_status=?,last_tested_at=?,updated_at=? WHERE id=?')
+            .run('error: ' + e.message.slice(0, 240), new Date().toISOString(), new Date().toISOString(), row.id);
+          return err(e.message, 502);
+        }
+      }
+      if (method === 'PATCH') {
+        if (!row) return err('MCP server not found.', 404);
+        try {
+          const data = normalizeMcpServer({
+            name: body?.name ?? row.name, url: body?.url ?? row.url,
+            headers: body?.headers ?? JSON.parse(row.headers_json || '{}'),
+            enabled: body?.enabled ?? Boolean(row.enabled)
+          });
+          db.prepare('UPDATE mcp_servers SET name=?,url=?,headers_json=?,enabled=?,updated_at=? WHERE id=?')
+            .run(data.name, data.url, JSON.stringify(data.headers), data.enabled, new Date().toISOString(), row.id);
+          return json({ server: publicMcpServer(db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(row.id)) });
+        } catch (e) { return err(e.message, 400); }
+      }
+      if (method === 'DELETE') {
+        const r = db.prepare('DELETE FROM mcp_servers WHERE id=?').run(id);
+        return r.changes ? json({ ok: true }) : err('MCP server not found.', 404);
+      }
+    }
+
+    if (path === '/api/memory' && method === 'GET') {
+      try {
+        const query = String(url.searchParams.get('q') || url.searchParams.get('query') || '').trim();
+        const options = { kind: url.searchParams.get('kind') || null, limit: url.searchParams.get('limit') || 100, offset: url.searchParams.get('offset') || 0 };
+        return json(query ? searchMemory(query, options) : listMemory(options));
+      } catch (e) { return err(e.message, 400); }
+    }
+    if (path === '/api/memory' && method === 'POST') {
+      try { return json(addMemory(body || {}, { source: 'ui' }), 201); }
+      catch (e) { return err(e.message, 400); }
+    }
+    if (seg[0] === 'api' && seg[1] === 'memory' && seg[2]) {
+      const id = decodeURIComponent(seg[2]);
+      try {
+        if (method === 'GET') return json(readMemory(id));
+        if (method === 'PATCH') return json(updateMemory(id, body || {}));
+        if (method === 'DELETE') return json(deleteMemory(id));
+      } catch (e) { return err(e.message, method === 'GET' ? 404 : 400); }
+    }
+
+    if (path === '/api/tools' && method === 'GET') {
+      return json({ tools: toolCatalog(), secrets: integrationSecretStatus() });
+    }
+    if (path === '/api/integrations' && method === 'GET') {
+      return json({ secrets: integrationSecretStatus() });
+    }
+    if (path === '/api/integrations/secrets' && method === 'POST') {
+      try { return json({ secret: saveEncryptedSecret(body?.name, body?.value), secrets: integrationSecretStatus() }); }
+      catch (e) { return err(e.message, 400); }
+    }
+    if (seg[0] === 'api' && seg[1] === 'integrations' && seg[2] === 'secrets' && seg[3] && method === 'DELETE') {
+      return json({ ...deleteEncryptedSecret(decodeURIComponent(seg[3])), secrets: integrationSecretStatus() });
+    }
+    if (seg[0] === 'api' && seg[1] === 'integrations' && seg[2] && seg[3] === 'action' && method === 'POST') {
+      try { return json({ result: await integrationAction(seg[2], body?.action, body?.params || {}) }); }
+      catch (e) { return err(e.message, 502); }
+    }
+
+    return err('API route not found.', 404);
+  } catch (error) {
+    console.error('AgentForge API error', error);
+    return err(error instanceof Error ? error.message : 'Internal error.', 500);
+  }
+}
+
+// WebSocket live events (same protocol as the Node host): client sends
+// {type:'subscribe', runId, after}; server streams {type:'event'|'message'}.
+export async function handleWebSocket(socket, request) {
+  if (!(await isAuthenticated(request))) {
+    socket.close(4401, 'Authentication required.');
+    return;
+  }
+  const subscriptions = new Set();
+  const send = (payload) => {
+    try { socket.send(JSON.stringify(payload)); } catch { /* closed */ }
+  };
+  const unsubscribeEvent = onRunEvent((event) => {
+    if (subscriptions.has(event.run_id)) send({ type: 'event', event });
+  });
+  const unsubscribeMessage = onRunMessage((message) => {
+    if (subscriptions.has(message.run_id)) send({ type: 'message', message });
+  });
+  socket.addEventListener('message', (event) => {
+    let message;
+    try { message = JSON.parse(event.data); } catch { send({ type: 'error', error: 'Invalid WebSocket message.' }); return; }
+    if (message.type !== 'subscribe' || typeof message.runId !== 'string') return;
+    const run = getRun(message.runId);
+    if (!run) { send({ type: 'error', error: 'Run not found.' }); return; }
+    subscriptions.add(run.id);
+    const after = Math.max(0, Number(message.after) || 0);
+    const rows = db.prepare('SELECT * FROM events WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT 1000').all(run.id, after);
+    for (const row of rows) {
+      send({ type: 'event', event: { event_id: row.id, run_id: run.id, type: row.type, ...JSON.parse(row.data_json), created_at: row.created_at } });
+    }
+    send({ type: 'subscribed', runId: run.id, lastEventId: rows.at(-1)?.id || after });
+  });
+  const cleanup = () => { unsubscribeEvent(); unsubscribeMessage(); };
+  socket.addEventListener('close', cleanup);
+  socket.addEventListener('error', cleanup);
+}

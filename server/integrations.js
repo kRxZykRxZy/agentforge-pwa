@@ -5,7 +5,7 @@ export const INTEGRATION_SECRETS = [
   ['SUPABASE_ACCESS_TOKEN','Supabase access token'],['SUPABASE_PROJECT_REF','Supabase project ref'],
   ['CLOUDFLARE_API_TOKEN','Cloudflare API token'],['CLOUDFLARE_ACCOUNT_ID','Cloudflare account ID'],
   ['RENDER_API_KEY','Render API key'],['GITHUB_TOKEN','GitHub token'],
-  ['FREEINFERENCE_API_KEY','FreeInference'],['DAYTONA_API_KEY','Daytona']
+  ['FREEINFERENCE_API_KEY','FreeInference'],['FREEINFERENCE_API_KEY_2','FreeInference account 2'],['DAYTONA_API_KEY','Daytona']
 ];
 const keyMaterial = () => process.env.AGENTFORGE_INTERNAL_KEY || process.env.SESSION_SECRET || process.env.APP_PASSWORD || '';
 const encKey = () => { const m=keyMaterial(); if(!m) throw new Error('Set AGENTFORGE_INTERNAL_KEY or SESSION_SECRET before saving encrypted secrets.'); return crypto.createHash('sha256').update('agentforge-secrets:'+m).digest(); };

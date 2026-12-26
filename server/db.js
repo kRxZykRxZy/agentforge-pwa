@@ -1,22 +1,35 @@
-import Database from 'better-sqlite3';
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { restoreDatabaseSnapshot, startDatabasePersistence, scheduleDatabaseSnapshot } from './persistence.js';
 
 const runEventEmitter = new EventEmitter();
 runEventEmitter.setMaxListeners(0);
 export const onRunEvent = (listener) => { runEventEmitter.on('event', listener); return () => runEventEmitter.off('event', listener); };
 export const onRunMessage = (listener) => { runEventEmitter.on('message', listener); return () => runEventEmitter.off('message', listener); };
-import { restoreDatabaseSnapshot, startDatabasePersistence, scheduleDatabaseSnapshot } from './persistence.js';
 
-const dbPath = path.resolve(process.env.DATABASE_PATH || './data/agentforge.sqlite');
-fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-await restoreDatabaseSnapshot(dbPath);
-const rawDb = new Database(dbPath);
-rawDb.pragma('journal_mode = WAL');
-rawDb.pragma('foreign_keys = ON');
-rawDb.pragma('busy_timeout = 5000');
+// Hosts:
+// - Node (Render/local): better-sqlite3 file, snapshotted to Supabase.
+// - Cloudflare Workers: the Durable Object injects a synchronous SQLite
+//   adapter (ctx.storage.sql) as globalThis.__AGENTFORGE_DB_ADAPTER__
+//   before importing this module; writes schedule a Supabase JSON snapshot
+//   via adapter.onWrite. Same schema/SQL either way.
+const injectedAdapter = globalThis.__AGENTFORGE_DB_ADAPTER__ || null;
+let rawDb;
+if (injectedAdapter) {
+  rawDb = injectedAdapter;
+} else {
+  const [{ default: Database }, fs, path] = await Promise.all([
+    import('better-sqlite3'), import('node:fs'), import('node:path')
+  ]);
+  const dbPath = path.default.resolve(process.env.DATABASE_PATH || './data/agentforge.sqlite');
+  fs.default.mkdirSync(path.default.dirname(dbPath), { recursive: true });
+  await restoreDatabaseSnapshot(dbPath);
+  rawDb = new Database(dbPath);
+  rawDb.pragma('journal_mode = WAL');
+  rawDb.pragma('foreign_keys = ON');
+  rawDb.pragma('busy_timeout = 5000');
+}
+export const isDurableObjectDb = Boolean(injectedAdapter);
 
 // Keep SQLite as the fast single-instance working cache; snapshots are durably stored in private Supabase Storage.
 export const db = new Proxy(rawDb, {
@@ -25,11 +38,21 @@ export const db = new Proxy(rawDb, {
       const statement = target.prepare(...args);
       return new Proxy(statement, {
         get(inner, key) {
-          if (key === 'run') return (...params) => { const result = inner.run(...params); scheduleDatabaseSnapshot(); return result; };
+          if (key === 'run') return (...params) => {
+            const result = inner.run(...params);
+            if (injectedAdapter) injectedAdapter.onWrite?.();
+            else scheduleDatabaseSnapshot();
+            return result;
+          };
           const value = Reflect.get(inner, key, inner);
           return typeof value === 'function' ? value.bind(inner) : value;
         }
       });
+    };
+    if (property === 'exec') return (...args) => {
+      const result = target.exec(...args);
+      if (injectedAdapter) injectedAdapter.onWrite?.();
+      return result;
     };
     const value = Reflect.get(target, property, target);
     return typeof value === 'function' ? value.bind(target) : value;
@@ -263,4 +286,4 @@ export function getRunEventsAfter(runId, after = 0) {
   return listEvents(runId, after, 1000);
 }
 
-startDatabasePersistence(rawDb);
+if (!injectedAdapter) startDatabasePersistence(rawDb);

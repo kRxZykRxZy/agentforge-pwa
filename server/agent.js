@@ -11,6 +11,8 @@ import { TOOL_DEFINITIONS, executeTool } from './tools.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { getConversationEnvironment, pauseConversationSandbox, terminateConversationCommands } from './daytona.js';
 import { enqueueFreeInference, freeInferenceQueueStats } from './freeinference-queue.js';
+import { freeInferenceKeys, activeKeyIndex, isRolloverError, rolloverKey, freeInferenceAccountStatus } from './freeinference-keys.js';
+export { freeInferenceAccountStatus };
 import { parsePlanSteps, normaliseTodos , filterChatModels } from './features.js';
 
 export { freeInferenceQueueStats };
@@ -28,19 +30,31 @@ const activeRuns = new Map();
 const subagentCounts = new Map();
 const pausedDeadlineTimers = new Map();
 
-function getClient() {
-  const apiKey = process.env.FREEINFERENCE_API_KEY;
+function getClient(keyIndex = activeKeyIndex()) {
+  const keys = freeInferenceKeys();
+  const apiKey = keys[keyIndex];
   if (!apiKey) throw new Error('FREEINFERENCE_API_KEY is not set in the backend environment.');
-  return new OpenAI({ apiKey, baseURL, timeout: 180000, maxRetries: 1 });
+  return new OpenAI({ apiKey, baseURL, timeout: 180000, maxRetries: 0 });
 }
 
 export async function fetchProviderModels() {
   // Every FreeInference request goes through the in-memory FIFO queue:
   // strictly one concurrent request, in arrival order.
   return enqueueFreeInference(async (signal) => {
-    const client = getClient();
-    const result = await client.models.list({ signal });
-    return filterChatModels(result.data || []).map((model) => ({ id: model.id, owned_by: model.owned_by || null }));
+    const keys = freeInferenceKeys();
+    let lastError;
+    for (let attempt = 0; attempt < Math.max(1, keys.length); attempt++) {
+      const keyIndex = activeKeyIndex(keys);
+      try {
+        const result = await getClient(keyIndex).models.list({ signal });
+        return filterChatModels(result.data || []).map((model) => ({ id: model.id, owned_by: model.owned_by || null }));
+      } catch (error) {
+        lastError = error;
+        if (!isRolloverError(error) || rolloverKey(keyIndex, error, keys) < 0) throw error;
+        console.warn(`FreeInference account ${keyIndex + 1} failed; rolled over to account ${activeKeyIndex(keys) + 1}.`);
+      }
+    }
+    throw lastError;
   });
 }
 
@@ -97,8 +111,33 @@ function safeJson(value, max = 10000) {
 
 const lastRequestByScope = new Map();
 
-async function streamCompletionQueued({ model, messages, tools, responseFormat, signal, onToken, reasoningLevel, cacheScope }) {
-  const client = getClient();
+async function streamCompletionQueued(options) {
+  const keys = freeInferenceKeys();
+  let lastError;
+  for (let attempt = 0; attempt < Math.max(1, keys.length); attempt++) {
+    const keyIndex = activeKeyIndex(keys);
+    let emitted = false;
+    try {
+      return await streamCompletionAttempt({
+        ...options, keyIndex,
+        onToken: (token) => { emitted = true; options.onToken?.(token); },
+        onEmit: () => { emitted = true; }
+      });
+    } catch (error) {
+      lastError = error;
+      // Never retry after tokens/tool calls streamed: that would duplicate
+      // output. Rollover applies to auth/quota/rate-limit failures, which
+      // happen before any content.
+      if (emitted || options.signal?.aborted || !isRolloverError(error)
+        || rolloverKey(keyIndex, error, keys) < 0) throw error;
+      console.warn(`FreeInference account ${keyIndex + 1} failed; rolled over to account ${activeKeyIndex(keys) + 1}.`);
+    }
+  }
+  throw lastError;
+}
+
+async function streamCompletionAttempt({ model, messages, tools, responseFormat, signal, onToken, onEmit, reasoningLevel, cacheScope, keyIndex }) {
+  const client = getClient(keyIndex);
   // Fixed parameter/key order and canonical messages/tools every request:
   // the prompt prefix (system + tools + history) must be byte-identical
   // to the previous step for FreeInference cached input to hit.
@@ -142,7 +181,7 @@ async function streamCompletionQueued({ model, messages, tools, responseFormat, 
     if (choice.finish_reason) finishReason = choice.finish_reason;
     const delta = choice.delta || {};
     if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
-      reasoningContent += delta.reasoning_content;
+      reasoningContent += delta.reasoning_content; onEmit?.();
     }
     if (typeof delta.content === 'string' && delta.content) {
       content += delta.content;
@@ -153,7 +192,7 @@ async function streamCompletionQueued({ model, messages, tools, responseFormat, 
       if (item.id) current.id += item.id;
       if (item.function?.name) current.function.name += item.function.name;
       if (item.function?.arguments) current.function.arguments += item.function.arguments;
-      calls.set(item.index, current);
+      calls.set(item.index, current); onEmit?.();
     }
   }
   const cachedTokens = usage?.prompt_tokens_details?.cached_tokens ?? usage?.cached_tokens ?? null;
