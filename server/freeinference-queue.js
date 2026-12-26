@@ -162,8 +162,8 @@ export class FifoQueue {
   }
 }
 
-const queueTimeoutMs = Number(process.env.FREEINFERENCE_QUEUE_TIMEOUT_MS ?? 600000);
-const executionTimeoutMs = Number(process.env.FREEINFERENCE_EXECUTION_TIMEOUT_MS ?? 300000);
+const queueTimeoutMs = Number(process.env.FREEINFERENCE_QUEUE_TIMEOUT_MS ?? 1800000);
+const executionTimeoutMs = Number(process.env.FREEINFERENCE_EXECUTION_TIMEOUT_MS ?? 1200000);
 
 export const freeInferenceQueue = new FifoQueue();
 

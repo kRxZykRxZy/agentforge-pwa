@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import {
   Activity, ArrowDown, ArrowUpRight, Bot, Check, CheckCircle2, ChevronDown, ChevronRight,
   Clock3, Code2, Cpu, FileCode2, FileText, Folder, FolderOpen, Gauge, LoaderCircle,
-  Bell, BellRing, ListChecks, LockKeyhole, MessageSquare, Server, Trash2,
+  Bell, BellRing, ListChecks, MessageSquare, Server, Trash2,
   Pause, Play, Plus, RefreshCw, Send, Settings2, ShieldCheck, Sparkles,
   Square, Terminal, Wrench, X, Zap, Search, Star, ArrowLeft, CheckCheck, Settings, MessageSquarePlus, MoreVertical, Eye, Brain, Github, KeyRound, PlugZap, BarChart3, Database, Cloud, Rocket
 } from 'lucide-react';
@@ -44,6 +44,8 @@ type SandboxLimit = { count: number; max: number; remaining: number; atLimit: bo
 type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }> };
 type StatusInfo = {
   requiresAuth: boolean; authenticated: boolean; apiKeyReady: boolean; providerBaseUrl: string;
+  auth?: { githubOAuth: boolean; cloudflareOAuth: boolean; cloudflareConnected: boolean; allowedGithubLogin: string; legacyPasswordLogin: boolean };
+  reasoningLevels?: string[];
   defaults: { chat: string; agent: string; persistentExecutor: string; persistentReviewer: string };
   maxPersistentHours: number;
   daytonaReady: boolean;
@@ -74,34 +76,24 @@ const previewText = (value?: string | null) => (value || '').replace(/[#>*_`~\[\
 const avatarHue = (value: string) => [...value].reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % 360;
 const relativeSize = (bytes = 0) => bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
-function LoginScreen({ onLogin }: { onLogin: (password: string) => Promise<void> }) {
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
-  const submit = async (event: FormEvent) => {
-    event.preventDefault(); setError(''); setLoading(true);
-    try { await onLogin(password); } catch (err) { setError(err instanceof Error ? err.message : 'Could not sign in.'); }
-    finally { setLoading(false); }
-  };
+function LoginScreen({ status }: { status: StatusInfo | null }) {
+  const error = new URLSearchParams(window.location.search).get('auth_error');
   return (
     <main className="auth-screen">
       <div className="auth-card">
         <div className="brand-mark large"><Sparkles size={23} /></div>
         <div className="eyebrow">PRIVATE AI WORKSPACE</div>
         <h1>Welcome back.</h1>
-        <p>Sign in to open your AgentForge workspace.</p>
-        <form onSubmit={submit} className="auth-form">
-          <label htmlFor="app-password">Workspace password</label>
-          <div className="password-field"><LockKeyhole size={17} /><input id="app-password" type="password" autoFocus value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter your password" /></div>
-          {error && <div className="inline-error">{error}</div>}
-          <button className="primary-button full" disabled={!password || loading}>{loading ? <LoaderCircle className="spin" size={17} /> : <LockKeyhole size={16} />} Sign in</button>
-        </form>
-        <div className="auth-foot"><ShieldCheck size={14} /> Your session is protected with an HTTP-only cookie.</div>
+        <p>Sign in with GitHub{status?.auth?.allowedGithubLogin ? ` as ${status.auth.allowedGithubLogin}` : ''} to open your AgentForge workspace.</p>
+        {error && <div className="inline-error">{error}</div>}
+        {status?.auth?.githubOAuth
+          ? <a className="primary-button full" href="/api/auth/github"><Github size={16} /> Sign in with GitHub</a>
+          : <div className="inline-error">GitHub OAuth is not configured yet. Set GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET, then redeploy.</div>}
+        <div className="auth-foot"><ShieldCheck size={14} /> Only the allowlisted GitHub account can sign in. Session is an HTTP-only cookie.</div>
       </div>
     </main>
   );
 }
-
 function FileTree({ entries, selected, onSelect, level = 0 }: { entries: TreeEntry[]; selected: string; onSelect: (entry: TreeEntry) => void; level?: number }) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
   return <div className="file-tree">
@@ -136,7 +128,7 @@ function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
   const [deletingChat, setDeletingChat] = useState<string | null>(null);
-  const [reasoningLevel, setReasoningLevel] = useState<string>(() => localStorage.getItem('agentforge:reasoning') || 'none');
+  const [reasoningLevel, setReasoningLevel] = useState<string>(() => localStorage.getItem('agentforge:reasoning') || 'medium');
   const [planMode, setPlanMode] = useState(false);
   const [resources, setResources] = useState<SandboxResources | null>(null);
   const [notificationsOn, setNotificationsOn] = useState(() => localStorage.getItem('agentforge:notifications') === 'on');
@@ -564,12 +556,6 @@ function App() {
     localStorage.setItem('agentforge:favourites', JSON.stringify(next));
     return next;
   });
-  const login = async (password: string) => {
-    await jsonFetch('/api/auth/login', { method: 'POST', body: JSON.stringify({ password }) });
-    loadedRunRef.current = null;
-    setAuthenticated(true);
-    await refreshStatus();
-  };
 
   const logout = async () => {
     await jsonFetch('/api/auth/logout', { method: 'POST' });
@@ -664,7 +650,7 @@ function App() {
 
   const newConversation = async () => {
     setMode('chat');
-    setPlanMode(false); setReasoningLevel('none'); localStorage.setItem('agentforge:reasoning', 'none');
+    setPlanMode(false); setReasoningLevel('medium'); localStorage.setItem('agentforge:reasoning', 'medium');
     // Already on an empty chat: reuse it, don't create duplicates.
     if (conversationId && messages.length === 0 && !currentRun) { setView('workspace'); setMobilePane('chat'); return; }
     streamRef.current?.close(); streamRef.current = null; loadedRunRef.current = null; freshRunRef.current = null;
@@ -706,7 +692,7 @@ function App() {
   };
 
   if (!authChecked) return <div className="boot-screen"><div className="brand-mark"><Sparkles /></div><LoaderCircle className="spin" size={20} /></div>;
-  if (status?.requiresAuth && !authenticated) return <LoginScreen onLogin={login} />;
+  if (status?.requiresAuth && !authenticated) return <LoginScreen status={status} />;
 
   const currentModel = mode === 'chat' ? chatModel : mode === 'persistent' ? executorModel : agentModel;
   const runLive = currentRun && ['queued', 'running', 'paused'].includes(currentRun.status);
@@ -988,6 +974,9 @@ function App() {
                 ? [['Test','test',{}],['Accounts','list_accounts',{}],['Projects','list_projects',{}],['Deployments','list_deployments',targetParams],['Deploy','deploy',targetParams],['List env','list_env',targetParams]]
                 : [['Test / Services','test',{}],['Deploys','list_deploys',targetParams],['Deploy','deploy',targetParams],['Logs','logs',targetParams],['List env','list_env',targetParams]];
               return <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">INTEGRATION</div><h1>{title}</h1><p>Connect, test, list, deploy, logs and env management. Credentials encrypted in Supabase state.</p></div><button className="secondary-button" onClick={loadToolsPage}><RefreshCw size={15} /> Refresh</button></div>
+              {provider==='cloudflare' && <div className="terminal-quick">{status?.auth?.cloudflareOAuth
+                ? <a className="secondary-button" href="/api/auth/cloudflare">{status.auth.cloudflareConnected ? 'Reconnect Cloudflare OAuth' : 'Connect Cloudflare OAuth'}</a>
+                : <span>Cloudflare OAuth client not configured — set CLOUDFLARE_OAUTH_CLIENT_ID/SECRET, or save an API token below.</span>}</div>}
               <form className="memory-form" onSubmit={e=>{e.preventDefault();saveSecret();}}><select value={secretName} onChange={e=>setSecretName(e.target.value)}>{secretOptions.map(n=><option key={n}>{n}</option>)}</select><input type="password" value={secretValue} onChange={e=>setSecretValue(e.target.value)} placeholder="Credential value (encrypted, never shown)" /><button className="primary-button">Save encrypted</button></form>
               <div className="terminal-form"><input value={integrationTarget} onChange={e=>setIntegrationTarget(e.target.value)} placeholder={targetLabel} /></div>
               <div className="terminal-quick">{actions.map(([label,action,params])=><button key={label} className="secondary-button" disabled={integrationBusy} onClick={()=>runIntegration(provider,action,params)}>{label}</button>)}</div>
@@ -1096,7 +1085,7 @@ function App() {
                 {currentRun && currentRun.mode !== 'persistent' && runLive && <div className="active-run-strip"><div className="live-indicator"><i /> RUN IN PROGRESS</div><span>{currentRun.executor_model}</span><div className="strip-spacer" /><button className="stop-control" onClick={() => control('stop')}><Square size={12} /> Stop</button></div>}
                 <form className="composer" onSubmit={handleSubmit}>
                   <textarea ref={promptRef} rows={2} value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={onPromptKeyDown} placeholder={mode === 'chat' ? 'Ask anything…' : mode === 'agent' ? 'Describe what you want the agent to build or do…' : runLive ? 'Send a follow-up instruction to the persistent agent…' : 'Set a goal for the persistent agent…'} disabled={!status?.apiKeyReady} />
-                  <div className="composer-footer"><div className="composer-meta"><span className="model-tag"><Cpu size={13} /><select className="model-picker" value={currentModel} onChange={e => { if (mode === 'chat') setChatModel(e.target.value); else if (mode === 'persistent') setExecutorModel(e.target.value); else setAgentModel(e.target.value); }} title="Model">{availableModels.map(model => <option key={model.id} value={model.id}>{model.id}</option>)}</select></span><select className="reasoning-picker" value={reasoningLevel} onChange={e => { setReasoningLevel(e.target.value); localStorage.setItem('agentforge:reasoning', e.target.value); }} title="Reasoning effort"><option value="none">Reasoning: none</option><option value="low">Reasoning: low</option><option value="medium">Reasoning: medium</option><option value="high">Reasoning: high</option></select>{mode !== 'chat' && <button type="button" className={`plan-toggle ${planMode ? 'on' : ''}`} onClick={() => setPlanMode(value => !value)} title="Plan first, approve steps before executing"><ListChecks size={12} /> Plan mode</button>}{mode === 'agent' && <span><Wrench size={12} /> Tools enabled</span>}{mode === 'persistent' && <span><Gauge size={12} /> Two-model loop</span>}</div><div className="composer-actions"><span className="keyboard-hint">↵ to send · Shift + ↵ for new line</span><button className="send-button" disabled={!prompt.trim() || !status?.apiKeyReady}><Send size={15} /></button></div></div>
+                  <div className="composer-footer"><div className="composer-meta"><span className="model-tag"><Cpu size={13} /><select className="model-picker" value={currentModel} onChange={e => { if (mode === 'chat') setChatModel(e.target.value); else if (mode === 'persistent') setExecutorModel(e.target.value); else setAgentModel(e.target.value); }} title="Model">{availableModels.map(model => <option key={model.id} value={model.id}>{model.id}</option>)}</select></span><select className="reasoning-picker" value={reasoningLevel} onChange={e => { setReasoningLevel(e.target.value); localStorage.setItem('agentforge:reasoning', e.target.value); }} title="Reasoning effort">{['none','minimal','low','medium','high','xhigh','max'].map(level => <option key={level} value={level}>Reasoning: {level}</option>)}</select>{mode !== 'chat' && <button type="button" className={`plan-toggle ${planMode ? 'on' : ''}`} onClick={() => setPlanMode(value => !value)} title="Plan first, approve steps before executing"><ListChecks size={12} /> Plan mode</button>}{mode === 'agent' && <span><Wrench size={12} /> Tools enabled</span>}{mode === 'persistent' && <span><Gauge size={12} /> Two-model loop</span>}</div><div className="composer-actions"><span className="keyboard-hint">↵ to send · Shift + ↵ for new line</span><button className="send-button" disabled={!prompt.trim() || !status?.apiKeyReady}><Send size={15} /></button></div></div>
                 </form>
                 <div className="composer-disclaimer">{mode === 'chat' ? 'Chat mode does not access your workspace or execute tools.' : 'Shell commands execute inside your persistent Daytona sandbox, not on your host machine.'} FreeInference may log prompts and responses for research; do not submit secrets. <a href="https://doc.freeinference.org/models" target="_blank" rel="noreferrer">Model info <ArrowUpRight size={11} /></a></div>
               </div>

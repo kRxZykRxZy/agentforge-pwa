@@ -14,17 +14,21 @@ import { enqueueFreeInference, freeInferenceQueueStats } from './freeinference-q
 import { freeInferenceKeys, activeKeyIndex, isRolloverError, rolloverKey, freeInferenceAccountStatus } from './freeinference-keys.js';
 export { freeInferenceAccountStatus };
 import { parsePlanSteps, normaliseTodos , filterChatModels } from './features.js';
+import { normaliseReasoningLevel, maxTokensForReasoning, downgradeReasoningLevel, isReasoningRejection, cycleBudgets } from './reasoning.js';
 
 export { freeInferenceQueueStats };
 
 const baseURL = process.env.FREEINFERENCE_BASE_URL || 'https://freeinference.org/v1';
-const configuredToolLimit = Number(process.env.MAX_AGENT_TOOL_CALLS ?? 30);
-const configuredReviewInterval = Number(process.env.PERSISTENT_REVIEW_INTERVAL_SECONDS ?? 30);
 const configuredMaxPersistentHours = Number(process.env.PERSISTENT_MAX_HOURS ?? 24);
-const maxToolCalls = Number.isFinite(configuredToolLimit) ? Math.max(1, Math.floor(configuredToolLimit)) : 30;
+// Executor cycles get a real budget (default 120 tool calls persistent /
+// 60 agent / 30 subagent, no forced wait between cycles) so a cycle can
+// finish a chunk of work before supervisor review interrupts it.
+const budgets = cycleBudgets();
+const maxToolCalls = budgets.agentToolCalls;
+const persistentToolCalls = budgets.persistentToolCalls;
 const maxSubagents = 3;
-const subagentToolLimit = 12;
-const reviewIntervalSeconds = Number.isFinite(configuredReviewInterval) ? Math.max(5, Math.floor(configuredReviewInterval)) : 30;
+const subagentToolLimit = budgets.subagentToolCalls;
+const reviewIntervalSeconds = budgets.reviewIntervalSeconds;
 const maxPersistentHours = Number.isFinite(configuredMaxPersistentHours) ? Math.max(1, Math.min(24, Math.floor(configuredMaxPersistentHours))) : 24;
 const activeRuns = new Map();
 const subagentCounts = new Map();
@@ -34,7 +38,7 @@ function getClient(keyIndex = activeKeyIndex()) {
   const keys = freeInferenceKeys();
   const apiKey = keys[keyIndex];
   if (!apiKey) throw new Error('FREEINFERENCE_API_KEY is not set in the backend environment.');
-  return new OpenAI({ apiKey, baseURL, timeout: 180000, maxRetries: 0 });
+  return new OpenAI({ apiKey, baseURL, timeout: budgets.requestTimeoutMs, maxRetries: 0 });
 }
 
 export async function fetchProviderModels() {
@@ -125,6 +129,19 @@ async function streamCompletionQueued(options) {
       });
     } catch (error) {
       lastError = error;
+      // Model rejected the reasoning effort: retry one level lower
+      // (same account, nothing emitted yet) instead of failing the run.
+      if (!emitted && !options.signal?.aborted && isReasoningRejection(error)) {
+        const lower = downgradeReasoningLevel(options.reasoningLevel);
+        if (lower) {
+          console.warn(`Reasoning effort ${options.reasoningLevel} rejected; retrying at ${lower}.`);
+          return streamCompletionQueued({ ...options, reasoningLevel: lower });
+        }
+        if (options.reasoningLevel) {
+          console.warn('Reasoning effort rejected; retrying without reasoning_effort.');
+          return streamCompletionQueued({ ...options, reasoningLevel: null });
+        }
+      }
       // Never retry after tokens/tool calls streamed: that would duplicate
       // output. Rollover applies to auth/quota/rate-limit failures, which
       // happen before any content.
@@ -148,8 +165,9 @@ async function streamCompletionAttempt({ model, messages, tools, responseFormat,
     params.parallel_tool_calls = true;
   }
   if (responseFormat) params.response_format = responseFormat;
-  if (['low', 'medium', 'high'].includes(reasoningLevel)) params.reasoning_effort = reasoningLevel;
-  params.max_tokens = 4096;
+  const effort = normaliseReasoningLevel(reasoningLevel);
+  if (effort) params.reasoning_effort = effort;
+  params.max_tokens = maxTokensForReasoning(effort);
   params.stream = true;
   params.stream_options = { include_usage: true };
   // Session affinity: stable per conversation+role so sequential steps
@@ -368,6 +386,7 @@ async function runSubagent(run, task, model, signal, environment, parentToolCall
 }
 
 async function executeAgentTurn(run, signal, cycle = 1) {
+  const toolLimit = run.mode === 'persistent' ? persistentToolCalls : maxToolCalls;
   const model = run.executor_model;
   const stats = { toolCalls: 0, lastContent: '' };
   if (!(await waitWhilePaused(run.id, signal))) return stats;
@@ -375,7 +394,7 @@ async function executeAgentTurn(run, signal, cycle = 1) {
   let toolCallCount = 0;
   let subagentCount = subagentCounts.get(run.id) || 0;
   const messages = loadConversationMessages(run.conversation_id, agentSystemPrompt, TOOL_DEFINITIONS);
-  for (let step = 0; step < maxToolCalls; step += 1) {
+  for (let step = 0; step < toolLimit; step += 1) {
     if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return stats;
     if (!(await waitWhilePaused(run.id, signal))) return stats;
     emitEvent(run.id, 'model_start', { model, cycle, step: step + 1, segment: `${cycle}:${step + 1}` });
@@ -463,8 +482,8 @@ async function executeAgentTurn(run, signal, cycle = 1) {
     }
 
     for (const call of result.toolCalls) {
-      if (toolCallCount >= maxToolCalls) {
-        emitEvent(run.id, 'limit', { message: `Reached the per-turn limit of ${maxToolCalls} tool calls. Ask a follow-up to continue.` });
+      if (toolCallCount >= toolLimit) {
+        emitEvent(run.id, 'limit', { message: `Reached the per-cycle limit of ${toolLimit} tool calls; continuing next cycle.` });
         stats.toolCalls = toolCallCount;
         return stats;
       }
@@ -483,7 +502,7 @@ async function executeAgentTurn(run, signal, cycle = 1) {
       messages.push(canonicalMessage({ role: 'tool', tool_call_id: call.id, name: toolName, content: outputText }));
     }
   }
-  emitEvent(run.id, 'limit', { message: `Reached the per-turn limit of ${maxToolCalls} tool calls. Ask a follow-up to continue.` });
+  emitEvent(run.id, 'limit', { message: `Reached the per-cycle limit of ${toolLimit} tool calls; continuing next cycle.` });
   stats.toolCalls = toolCallCount;
   return stats;
 }
@@ -643,7 +662,7 @@ Next instruction: ${review.next_instruction || 'Continue toward the goal and ver
     // finishes or is paused by the user.
     const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
     emitEvent(run.id, 'persistent_wait', { seconds: Math.min(reviewIntervalSeconds, remaining), remaining_seconds: remaining });
-    if (remaining > 0 && !await sleepWithControl(run.id, Math.min(reviewIntervalSeconds, remaining), signal)) return;
+    if (reviewIntervalSeconds > 0 && remaining > 0 && !await sleepWithControl(run.id, Math.min(reviewIntervalSeconds, remaining), signal)) return;
   }
 
   if (!signal.aborted && !['cancelled', 'failed'].includes(currentStatus(run.id))) {
@@ -806,6 +825,7 @@ export function restartPersistentRuns(getActivePersistentRuns) {
   }
 }
 
+export const cycleBudgetInfo = budgets;
 export const defaults = {
   chat: process.env.DEFAULT_CHAT_MODEL || 'glm-5.3-flash',
   agent: process.env.DEFAULT_AGENT_MODEL || 'deepseek-v4-flash',

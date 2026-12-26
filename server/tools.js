@@ -145,7 +145,7 @@ export async function searchWeb(query, maxResults, signal, runner = null, fetchI
   }
   throw lastError || new Error('Search failed.');
 }
-import { integrationAction, cleanToken } from './integrations.js';
+import { integrationAction, cleanToken, cloudflareBearerToken } from './integrations.js';
 import { applyUnifiedDiff } from './edit-file.js';
 import { addMemory, listMemory, readMemory, searchMemory } from './memory.js';
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -359,7 +359,7 @@ export const TOOL_DEFINITIONS = [
   {type:'function',function:{name:'render_api',description:'Render API: test/list_services/get_service/list_deploys/deploy/logs/list_env/set_env/delete_env. Params: service_id,name,value.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
   {type:'function',function:{name:'github_api',description:'GitHub API: test/create_repo/list_repos/get_repo/list_prs/create_pr/list_ci/rerun_ci/logs. create_repo params: name,description,private,auto_init. Other params: repo owner/name,title,head,base,body,run_id.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
   {type:'function',function:{name:'github_push',description:'Commit the sandbox workspace (or cwd) and push to GitHub using the saved GITHUB_TOKEN server-side. The token is injected only for this command, masked in output, and never stored in the git remote. Creates the repo first if create_repo is true. Use this instead of shell git push (shell has no credentials).',parameters:obj({repo:{type:'string',description:'owner/name'},cwd:{type:'string'},branch:{type:'string'},commit_message:{type:'string'},create_repo:{type:'boolean'},private:{type:'boolean'},force:{type:'boolean'}},['repo'])}},
-  {type:'function',function:{name:'cloudflare_deploy',description:'Deploy a built directory to Cloudflare Pages with wrangler using saved CLOUDFLARE_API_TOKEN/ACCOUNT_ID server-side (injected only for this command, masked in output). Creates the Pages project if missing. Use instead of shell wrangler (shell has no credentials). Returns the deployment URL from wrangler output.',parameters:obj({project:{type:'string'},directory:{type:'string',description:'Built output dir relative to cwd, default dist'},cwd:{type:'string'},branch:{type:'string'}},['project'])}}
+  {type:'function',function:{name:'cloudflare_deploy',description:'Deploy a built directory to Cloudflare Pages with wrangler using saved Cloudflare OAuth/API token + account ID server-side (injected only for this command, masked in output). Creates the Pages project if missing. Use instead of shell wrangler (shell has no credentials). Returns the deployment URL from wrangler output.',parameters:obj({project:{type:'string'},directory:{type:'string',description:'Built output dir relative to cwd, default dist'},cwd:{type:'string'},branch:{type:'string'}},['project'])}}
 
 ];
 
@@ -454,7 +454,7 @@ export async function executeTool(name, args, signal, onOutput, environment) {
       return { repo: `${owner}/${name}`, url: repoInfo?.html_url || `https://github.com/${owner}/${name}`, branch, ...result };
     }
     case 'cloudflare_deploy': {
-      const token = needSecret('CLOUDFLARE_API_TOKEN');
+      const token = await cloudflareBearerToken();
       const test = await integrationAction('cloudflare', 'test', {}, signal);
       const accountId = cleanToken(process.env.CLOUDFLARE_ACCOUNT_ID) || test?.account_id;
       if (!accountId) throw new Error('Cloudflare account could not be resolved from the saved token.');

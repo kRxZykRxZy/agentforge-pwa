@@ -16,7 +16,9 @@ import {
 } from '../server/daytona.js';
 import { toolCatalog } from '../server/tools.js';
 import { normalizeMcpServer, publicMcpServer, testMcpServer } from '../server/mcp.js';
-import { integrationSecretStatus, saveEncryptedSecret, deleteEncryptedSecret, loadEncryptedSecrets, integrationAction } from '../server/integrations.js';
+import { integrationSecretStatus, saveEncryptedSecret, deleteEncryptedSecret, loadEncryptedSecrets, integrationAction, saveCloudflareOAuthTokens } from '../server/integrations.js';
+import { authRequired, githubOAuthConfigured, cloudflareOAuthConfigured, legacyPasswordLoginEnabled, allowedGithubLogin, appBaseUrl, createOAuthState, verifyOAuthState, githubAuthorizeUrl, cloudflareAuthorizeUrl, exchangeGithubCode, isAllowedGithubUser, exchangeCloudflareCode, sessionSubjectAllowed, stateCookie, clearStateCookie } from '../server/oauth.js';
+import { normaliseReasoningLevel, REASONING_LEVELS } from '../server/reasoning.js';
 import { addMemory, listMemory, readMemory, searchMemory, updateMemory, deleteMemory } from '../server/memory.js';
 import { supabaseStateReady } from '../server/persistence.js';
 
@@ -50,11 +52,11 @@ async function hmacKey() {
   return crypto.subtle.importKey('raw', new TextEncoder().encode(sessionSecret()),
     { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 }
-async function issueSession() {
+async function issueSession(sub = 'agentforge-workspace') {
   const header = b64url(new TextEncoder().encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
   const now = Math.floor(Date.now() / 1000);
   const payload = b64url(new TextEncoder().encode(JSON.stringify(
-    { sub: 'agentforge-workspace', iat: now, exp: now + 7 * 24 * 3600 })));
+    { sub, iat: now, exp: now + 7 * 24 * 3600 })));
   const signature = await crypto.subtle.sign('HMAC', await hmacKey(),
     new TextEncoder().encode(`${header}.${payload}`));
   return `${header}.${payload}.${b64url(signature)}`;
@@ -68,7 +70,7 @@ async function verifySession(token) {
       b64urlDecode(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
     if (!valid) return false;
     const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1])));
-    return !payload.exp || payload.exp > Math.floor(Date.now() / 1000);
+    return (!payload.exp || payload.exp > Math.floor(Date.now() / 1000)) && sessionSubjectAllowed(payload.sub);
   } catch { return false; }
 }
 function sessionCookie(request) {
@@ -77,9 +79,19 @@ function sessionCookie(request) {
   return part ? decodeURIComponent(part.slice('agentforge_session='.length)) : '';
 }
 async function isAuthenticated(request) {
-  if (!appPassword()) return true;
+  if (!authRequired()) return true;
   return verifySession(sessionCookie(request));
 }
+function cookieValue(request, name) {
+  const part = (request.headers.get('cookie') || '').split(';').map((p) => p.trim())
+    .find((p) => p.startsWith(`${name}=`));
+  return part ? decodeURIComponent(part.slice(name.length + 1)) : '';
+}
+const redirect = (location, cookies = []) => {
+  const headers = new Headers({ location });
+  for (const cookie of cookies) headers.append('set-cookie', cookie);
+  return new Response(null, { status: 302, headers });
+};
 function safeEqual(a, b) {
   const left = new TextEncoder().encode(String(a));
   const right = new TextEncoder().encode(String(b));
@@ -172,7 +184,11 @@ export async function handleRequest(request, ctx = {}) {
     if (path === '/api/status') {
       const daytonaAuth = await checkDaytonaAuth();
       return json({
-        requiresAuth: Boolean(appPassword()),
+        requiresAuth: authRequired(),
+        auth: { githubOAuth: githubOAuthConfigured(), cloudflareOAuth: cloudflareOAuthConfigured(),
+          cloudflareConnected: Boolean(process.env.CLOUDFLARE_OAUTH_ACCESS_TOKEN),
+          allowedGithubLogin: allowedGithubLogin(), legacyPasswordLogin: legacyPasswordLoginEnabled() },
+        reasoningLevels: REASONING_LEVELS,
         authenticated: await isAuthenticated(request),
         apiKeyReady: freeInferenceAccountStatus().configured > 0,
         accounts: freeInferenceAccountStatus(),
@@ -187,7 +203,36 @@ export async function handleRequest(request, ctx = {}) {
         supabaseState: supabaseStateReady()
       });
     }
+    if (path === '/api/auth/github' && method === 'GET') {
+      if (!githubOAuthConfigured()) return err('GitHub OAuth is not configured. Set GITHUB_OAUTH_CLIENT_ID/SECRET.', 503);
+      const state = createOAuthState(sessionSecret(), 'github-login');
+      return redirect(githubAuthorizeUrl(process.env, appBaseUrl(process.env, request.url), state),
+        [stateCookie('agentforge_oauth_state', state, url.protocol === 'https:')]);
+    }
+    if (path === '/api/auth/github/callback' && method === 'GET') {
+      const state = url.searchParams.get('state') || '';
+      if (!verifyOAuthState(sessionSecret(), state, 'github-login')
+        || state !== cookieValue(request, 'agentforge_oauth_state')) {
+        return err('Invalid OAuth state. Try signing in again.', 400);
+      }
+      try {
+        const user = await exchangeGithubCode(process.env, appBaseUrl(process.env, request.url),
+          url.searchParams.get('code') || '');
+        if (!isAllowedGithubUser(user.login)) {
+          return err(`GitHub account ${user.login} is not allowed. Only ${allowedGithubLogin()} can sign in.`, 403);
+        }
+        const token = await issueSession(`github:${user.login}`);
+        const secure = url.protocol === 'https:';
+        return redirect('/', [
+          `agentforge_session=${encodeURIComponent(token)}; HttpOnly; ${secure ? 'Secure; ' : ''}SameSite=Lax; Path=/; Max-Age=${7 * 24 * 3600}`,
+          clearStateCookie('agentforge_oauth_state')]);
+      } catch (error) { return err(error.message || 'GitHub sign-in failed.', 502); }
+    }
     if (path === '/api/auth/login' && method === 'POST') {
+      // Password login replaced by GitHub OAuth; legacy only if explicitly enabled.
+      if (!legacyPasswordLoginEnabled() || githubOAuthConfigured()) {
+        return err('Password login is disabled. Sign in with GitHub.', 410);
+      }
       if (loginLimited(request.headers.get('cf-connecting-ip') || 'unknown')) {
         return err('Too many login attempts. Try again later.', 429);
       }
@@ -212,6 +257,25 @@ export async function handleRequest(request, ctx = {}) {
 
     const body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) ? await readBody(request).catch((e) => { throw e; }) : {};
 
+    if (path === '/api/auth/cloudflare' && method === 'GET') {
+      if (!cloudflareOAuthConfigured()) return err('Cloudflare OAuth is not configured. Set CLOUDFLARE_OAUTH_CLIENT_ID/SECRET, or use an API token in Tools > Secrets.', 503);
+      const state = createOAuthState(sessionSecret(), 'cloudflare-connect');
+      return redirect(cloudflareAuthorizeUrl(process.env, appBaseUrl(process.env, request.url), state),
+        [stateCookie('agentforge_cf_state', state, url.protocol === 'https:')]);
+    }
+    if (path === '/api/auth/cloudflare/callback' && method === 'GET') {
+      const state = url.searchParams.get('state') || '';
+      if (!verifyOAuthState(sessionSecret(), state, 'cloudflare-connect')
+        || state !== cookieValue(request, 'agentforge_cf_state')) {
+        return err('Invalid OAuth state. Try connecting again.', 400);
+      }
+      try {
+        const tokens = await exchangeCloudflareCode(process.env, appBaseUrl(process.env, request.url),
+          url.searchParams.get('code') || '');
+        saveCloudflareOAuthTokens(tokens);
+        return redirect('/?cloudflare=connected', [clearStateCookie('agentforge_cf_state')]);
+      } catch (error) { return err(error.message || 'Cloudflare connect failed.', 502); }
+    }
     if (path === '/api/models') {
       try {
         return json({ models: await fetchProviderModels(), source: 'FreeInference /v1/models' });
@@ -348,7 +412,7 @@ export async function handleRequest(request, ctx = {}) {
       const reviewerModel = String(body?.reviewerModel || defaults.persistentReviewer).trim();
       if (!executorModel || executorModel.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(executorModel)) return err('Invalid model ID.');
       if (!reviewerModel || reviewerModel.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(reviewerModel)) return err('Invalid reviewer model ID.');
-      const reasoningLevel = ['low', 'medium', 'high'].includes(body?.reasoningLevel) ? body.reasoningLevel : null;
+      const reasoningLevel = normaliseReasoningLevel(body?.reasoningLevel);
       const run = createRun({
         conversationId: conversation.id, mode, prompt, executorModel,
         reviewerModel: mode === 'persistent' ? reviewerModel : null,

@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
 import { db } from './db.js';
+import { cloudflareOAuthConfigured, refreshCloudflareToken } from './oauth.js';
 
 export const INTEGRATION_SECRETS = [
   ['SUPABASE_ACCESS_TOKEN','Supabase access token'],['SUPABASE_PROJECT_REF','Supabase project ref'],
   ['CLOUDFLARE_API_TOKEN','Cloudflare API token'],['CLOUDFLARE_ACCOUNT_ID','Cloudflare account ID'],
+  ['CLOUDFLARE_OAUTH_ACCESS_TOKEN','Cloudflare OAuth access token'],['CLOUDFLARE_OAUTH_REFRESH_TOKEN','Cloudflare OAuth refresh token'],
   ['RENDER_API_KEY','Render API key'],['GITHUB_TOKEN','GitHub token'],
   ['FREEINFERENCE_API_KEY','FreeInference'],['FREEINFERENCE_API_KEY_2','FreeInference account 2'],['DAYTONA_API_KEY','Daytona']
 ];
@@ -68,6 +70,25 @@ function redact(v){
   if(v&&typeof v==='object'){const o={};for(const[k,val]of Object.entries(v))o[k]=/token|secret|password|api[_-]?key|authorization/i.test(k)?'••••••••':redact(val);return o;}
   return v;
 }
+// Agent account control: prefer the Cloudflare OAuth access token
+// (refreshing + re-encrypting it when expired); fall back to API token.
+export async function cloudflareBearerToken(){
+  const expires=Number(process.env.CLOUDFLARE_OAUTH_EXPIRES_AT||0);
+  if(process.env.CLOUDFLARE_OAUTH_ACCESS_TOKEN && (!expires || expires>Date.now()+60000))
+    return cleanToken(process.env.CLOUDFLARE_OAUTH_ACCESS_TOKEN);
+  if(process.env.CLOUDFLARE_OAUTH_REFRESH_TOKEN && cloudflareOAuthConfigured()){
+    const t=await refreshCloudflareToken(process.env,process.env.CLOUDFLARE_OAUTH_REFRESH_TOKEN);
+    saveCloudflareOAuthTokens(t);
+    return cleanToken(t.access_token);
+  }
+  return need('CLOUDFLARE_API_TOKEN');
+}
+export function saveCloudflareOAuthTokens(t){
+  if(t.access_token) saveEncryptedSecret('CLOUDFLARE_OAUTH_ACCESS_TOKEN',t.access_token);
+  if(t.refresh_token) saveEncryptedSecret('CLOUDFLARE_OAUTH_REFRESH_TOKEN',t.refresh_token);
+  if(t.expires_in) saveEncryptedSecret('CLOUDFLARE_OAUTH_EXPIRES_AT',String(Date.now()+Number(t.expires_in)*1000));
+  return {connected:Boolean(t.access_token),expiresAt:process.env.CLOUDFLARE_OAUTH_EXPIRES_AT||null};
+}
 export async function integrationAction(provider,action,p={},signal){
   p=p&&typeof p==='object'?p:{};
   let out;
@@ -84,7 +105,7 @@ export async function integrationAction(provider,action,p={},signal){
     else if(action==='deploy_function') throw new Error('Deploy Edge Functions from sandbox with Supabase CLI using SUPABASE_ACCESS_TOKEN, or use list_functions/set_secret here.');
     else throw new Error('Unknown Supabase action: '+action);
   } else if(provider==='cloudflare'){
-    const h={authorization:`Bearer ${need('CLOUDFLARE_API_TOKEN')}`}, base='https://api.cloudflare.com/client/v4';
+    const h={authorization:`Bearer ${await cloudflareBearerToken()}`}, base='https://api.cloudflare.com/client/v4';
     const proj=p.project||p.project_name;
     let acct=cleanToken(p.account_id||process.env.CLOUDFLARE_ACCOUNT_ID||'');
     if(['undefined','null'].includes(acct)) acct='';
@@ -98,7 +119,7 @@ export async function integrationAction(provider,action,p={},signal){
       return acct;
     };
     if(action==='test'){
-      const verify=await api(`${base}/user/tokens/verify`,{headers:h,signal});
+      const verify=process.env.CLOUDFLARE_OAUTH_ACCESS_TOKEN?{success:true,result:{status:'oauth'}}:await api(`${base}/user/tokens/verify`,{headers:h,signal});
       let account_id=null, accounts=[];
       try{ const r=await api(`${base}/accounts`,{headers:h,signal}); accounts=(r.result||[]).map(a=>({id:a.id,name:a.name})); account_id=accounts[0]?.id||null; if(account_id&&!process.env.CLOUDFLARE_ACCOUNT_ID) process.env.CLOUDFLARE_ACCOUNT_ID=account_id; }catch(e){ accounts=[]; }
       out={...verify,account_id:account_id||acct||null,accounts};

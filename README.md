@@ -50,3 +50,44 @@ quota/auth/rate-limit), DAYTONA_API_KEY, APP_PASSWORD, SESSION_SECRET,
 SUPABASE_STATE_ENDPOINT, AGENTFORGE_INTERNAL_KEY, plus integration tokens
 (GITHUB_TOKEN, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
 SUPABASE_ACCESS_TOKEN, SUPABASE_PROJECT_REF, RENDER_API_KEY).
+
+## Auth: GitHub OAuth login + Cloudflare OAuth account control
+
+Password login is replaced by GitHub OAuth, allowlisted to
+`GITHUB_ALLOWED_LOGIN` (default `kRxZykRxZy`). Setup, in order (do this
+before deploying, or you will be locked out):
+
+1. GitHub > Settings > Developer settings > OAuth Apps > New OAuth App.
+   Homepage `https://agentforge-pwa.londonhussein1992.workers.dev`,
+   callback `https://agentforge-pwa.londonhussein1992.workers.dev/api/auth/github/callback`.
+2. `wrangler secret put GITHUB_OAUTH_CLIENT_ID` and
+   `wrangler secret put GITHUB_OAUTH_CLIENT_SECRET`.
+3. Deploy (`npm run cf:deploy`), open the site, Sign in with GitHub.
+   Other GitHub accounts get 403. Existing password sessions are invalid.
+   Emergency local recovery only: `ALLOW_LEGACY_PASSWORD_LOGIN=true` +
+   `APP_PASSWORD` (ignored while GitHub OAuth is configured).
+
+Cloudflare OAuth lets the agent control the Cloudflare account (preferred
+over a static API token; token remains the fallback):
+
+1. Cloudflare dashboard > Manage Account > OAuth clients > Create client
+   (private, authorization-code, `client_secret_basic`), redirect
+   `https://agentforge-pwa.londonhussein1992.workers.dev/api/auth/cloudflare/callback`,
+   scopes: `offline_access`, `user-details.read`, `account-settings.read`,
+   `workers-scripts.write`, `workers-kv-storage.write`, `workers-r2.write`,
+   `workers-d1.write`, `pages.write`, `zone.read`, `dns.write`
+   (override with `CLOUDFLARE_OAUTH_SCOPES`).
+2. `wrangler secret put CLOUDFLARE_OAUTH_CLIENT_ID` / `..._CLIENT_SECRET`.
+3. In AgentForge: Tools > Cloudflare > Connect Cloudflare OAuth, consent.
+   Access/refresh tokens are stored encrypted (Supabase state), refreshed
+   automatically, and used by `cloudflare_pages_api` + `cloudflare_deploy`.
+
+## Reasoning effort + executor cycle budget
+
+Picker: none/minimal/low/medium/high/xhigh/max, sent as FreeInference
+`reasoning_effort` (none is explicit), with output budget scaling
+4k-16k tokens and automatic downgrade if a model rejects a level.
+Persistent executor cycles default to 120 tool calls
+(`PERSISTENT_EXECUTOR_TOOL_CALLS`), agent 60, subagent 30, no forced wait
+between cycles (`PERSISTENT_REVIEW_INTERVAL_SECONDS=0`), FreeInference
+request timeout 15 min, queue execution timeout 20 min.

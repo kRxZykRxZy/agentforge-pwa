@@ -19,7 +19,9 @@ import { aggregateUsage } from './features.js';
 import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, pauseConversationSandboxIfIdle, listManagedEnvironments, deleteManagedEnvironment, checkDaytonaAuth, getSandboxResources, startIdleAutoPause, runSandboxCommand } from './daytona.js';
 import { toolCatalog, secretStatus } from './tools.js';
 import { normalizeMcpServer, publicMcpServer, testMcpServer } from './mcp.js';
-import { integrationSecretStatus, saveEncryptedSecret, deleteEncryptedSecret, loadEncryptedSecrets, integrationAction } from './integrations.js';
+import { integrationSecretStatus, saveEncryptedSecret, deleteEncryptedSecret, loadEncryptedSecrets, integrationAction, saveCloudflareOAuthTokens } from './integrations.js';
+import { authRequired, githubOAuthConfigured, cloudflareOAuthConfigured, legacyPasswordLoginEnabled, allowedGithubLogin, appBaseUrl, createOAuthState, verifyOAuthState, githubAuthorizeUrl, cloudflareAuthorizeUrl, exchangeGithubCode, isAllowedGithubUser, exchangeCloudflareCode, sessionSubjectAllowed } from './oauth.js';
+import { normaliseReasoningLevel, REASONING_LEVELS } from './reasoning.js';
 import { addMemory, listMemory, readMemory, searchMemory, updateMemory, deleteMemory } from './memory.js';
 loadEncryptedSecrets();
 
@@ -46,23 +48,24 @@ app.use((req, res, next) => {
 
 const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: 'draft-8', legacyHeaders: false });
 
-function issueSession(res, req) {
-  const token = jwt.sign({ sub: 'agentforge-workspace' }, sessionSecret, { expiresIn: '7d' });
+function issueSession(res, req, sub = 'agentforge-workspace') {
+  const token = jwt.sign({ sub }, sessionSecret, { expiresIn: '7d' });
   res.cookie('agentforge_session', token, {
     httpOnly: true,
     secure: req.secure || req.get('x-forwarded-proto') === 'https',
-    sameSite: 'strict',
+    sameSite: 'lax',
     path: '/',
     maxAge: 7 * 24 * 60 * 60 * 1000
   });
 }
 
 function requireAuth(req, res, next) {
-  if (!appPassword) return next();
+  if (!authRequired()) return next();
   const token = req.cookies?.agentforge_session;
   if (!token) return res.status(401).json({ error: 'Authentication required.', auth_required: true });
   try {
-    jwt.verify(token, sessionSecret);
+    const payload = jwt.verify(token, sessionSecret);
+    if (!sessionSubjectAllowed(payload.sub)) throw new Error('not allowed');
     next();
   } catch {
     return res.status(401).json({ error: 'Session expired. Sign in again.', auth_required: true });
@@ -85,12 +88,16 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.get('/api/status', async (req, res) => {
-  let authenticated = !appPassword;
-  if (appPassword && req.cookies?.agentforge_session) {
-    try { jwt.verify(req.cookies.agentforge_session, sessionSecret); authenticated = true; } catch { authenticated = false; }
+  let authenticated = !authRequired();
+  if (authRequired() && req.cookies?.agentforge_session) {
+    try { authenticated = sessionSubjectAllowed(jwt.verify(req.cookies.agentforge_session, sessionSecret).sub); } catch { authenticated = false; }
   }
   res.json({
-    requiresAuth: Boolean(appPassword),
+    requiresAuth: authRequired(),
+    auth: { githubOAuth: githubOAuthConfigured(), cloudflareOAuth: cloudflareOAuthConfigured(),
+      cloudflareConnected: Boolean(process.env.CLOUDFLARE_OAUTH_ACCESS_TOKEN),
+      allowedGithubLogin: allowedGithubLogin(), legacyPasswordLogin: legacyPasswordLoginEnabled() },
+    reasoningLevels: REASONING_LEVELS,
     authenticated,
     apiKeyReady: Boolean(process.env.FREEINFERENCE_API_KEY && !/replace|your[-_ ]?key/i.test(process.env.FREEINFERENCE_API_KEY)),
     daytonaReady: (await checkDaytonaAuth()).authenticated,
@@ -103,7 +110,31 @@ app.get('/api/status', async (req, res) => {
   });
 });
 
+const baseUrlOf = (req) => appBaseUrl(process.env, `${req.protocol}://${req.get('host')}${req.originalUrl}`);
+const stateCookieOpts = (req) => ({ httpOnly: true, secure: req.secure || req.get('x-forwarded-proto') === 'https', sameSite: 'lax', path: '/api/auth', maxAge: 600000 });
+app.get('/api/auth/github', (req, res) => {
+  if (!githubOAuthConfigured()) return res.status(503).json({ error: 'GitHub OAuth is not configured. Set GITHUB_OAUTH_CLIENT_ID/SECRET.' });
+  const state = createOAuthState(sessionSecret, 'github-login');
+  res.cookie('agentforge_oauth_state', state, stateCookieOpts(req));
+  res.redirect(githubAuthorizeUrl(process.env, baseUrlOf(req), state));
+});
+app.get('/api/auth/github/callback', async (req, res) => {
+  const state = String(req.query.state || '');
+  if (!verifyOAuthState(sessionSecret, state, 'github-login') || state !== req.cookies?.agentforge_oauth_state) {
+    return res.status(400).json({ error: 'Invalid OAuth state. Try signing in again.' });
+  }
+  try {
+    const user = await exchangeGithubCode(process.env, baseUrlOf(req), String(req.query.code || ''));
+    if (!isAllowedGithubUser(user.login)) return res.status(403).json({ error: `GitHub account ${user.login} is not allowed. Only ${allowedGithubLogin()} can sign in.` });
+    issueSession(res, req, `github:${user.login}`);
+    res.clearCookie('agentforge_oauth_state', { path: '/api/auth' });
+    res.redirect('/');
+  } catch (error) { res.status(502).json({ error: error.message || 'GitHub sign-in failed.' }); }
+});
 app.post('/api/auth/login', loginLimiter, (req, res) => {
+  if (!legacyPasswordLoginEnabled() || githubOAuthConfigured()) {
+    return res.status(410).json({ error: 'Password login is disabled. Sign in with GitHub.' });
+  }
   if (!appPassword) return res.json({ ok: true, authRequired: false });
   if (!safeEqual(req.body?.password || '', appPassword)) return res.status(401).json({ error: 'Incorrect password.' });
   issueSession(res, req);
@@ -116,10 +147,27 @@ app.post('/api/auth/logout', (_req, res) => {
 });
 
 app.use('/api', (req, res, next) => {
-  if (['/health', '/status', '/auth/login', '/auth/logout'].includes(req.path)) return next();
+  if (['/health', '/status', '/auth/login', '/auth/logout', '/auth/github', '/auth/github/callback'].includes(req.path)) return next();
   return requireAuth(req, res, next);
 });
 
+app.get('/api/auth/cloudflare', (req, res) => {
+  if (!cloudflareOAuthConfigured()) return res.status(503).json({ error: 'Cloudflare OAuth is not configured. Set CLOUDFLARE_OAUTH_CLIENT_ID/SECRET, or use an API token in Tools > Secrets.' });
+  const state = createOAuthState(sessionSecret, 'cloudflare-connect');
+  res.cookie('agentforge_cf_state', state, stateCookieOpts(req));
+  res.redirect(cloudflareAuthorizeUrl(process.env, baseUrlOf(req), state));
+});
+app.get('/api/auth/cloudflare/callback', async (req, res) => {
+  const state = String(req.query.state || '');
+  if (!verifyOAuthState(sessionSecret, state, 'cloudflare-connect') || state !== req.cookies?.agentforge_cf_state) {
+    return res.status(400).json({ error: 'Invalid OAuth state. Try connecting again.' });
+  }
+  try {
+    saveCloudflareOAuthTokens(await exchangeCloudflareCode(process.env, baseUrlOf(req), String(req.query.code || '')));
+    res.clearCookie('agentforge_cf_state', { path: '/api/auth' });
+    res.redirect('/?cloudflare=connected');
+  } catch (error) { res.status(502).json({ error: error.message || 'Cloudflare connect failed.' }); }
+});
 app.get('/api/models', async (_req, res) => {
   try {
     const models = await fetchProviderModels();
@@ -316,8 +364,7 @@ app.post('/api/runs', (req, res) => {
   if (!executorModel || executorModel.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(executorModel)) return res.status(400).json({ error: 'Invalid model ID.' });
   if (!reviewerModel || reviewerModel.length > 160 || !/^[a-zA-Z0-9._:/-]+$/.test(reviewerModel)) return res.status(400).json({ error: 'Invalid reviewer model ID.' });
 
-  const reasoningLevel = ['low', 'medium', 'high'].includes(req.body?.reasoningLevel)
-    ? req.body.reasoningLevel : null;
+  const reasoningLevel = normaliseReasoningLevel(req.body?.reasoningLevel);
   const run = createRun({
     conversationId: conversation.id,
     mode,
@@ -489,7 +536,7 @@ wss.on('connection', (ws) => {
 });
 server.listen(port, '0.0.0.0', () => {
   console.log(`AgentForge listening on ${port} (HTTP + WebSocket)`);
-  if (!appPassword) console.warn('APP_PASSWORD is empty: authentication is disabled. Set it before exposing this service publicly.');
+  if (!authRequired()) console.warn('GitHub OAuth is not configured: authentication is disabled. Set GITHUB_OAUTH_CLIENT_ID/SECRET before exposing this service publicly.');
   if (!process.env.FREEINFERENCE_API_KEY) console.warn('FREEINFERENCE_API_KEY is not set. Add it to the backend environment.');
   restartPersistentRuns(getActivePersistentRuns);
   startIdleAutoPause();
