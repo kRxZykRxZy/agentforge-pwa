@@ -1,7 +1,7 @@
 name = "agentforge-pwa"
 main = "worker/index.js"
 compatibility_date = "2026-01-01"
-compatibility_flags = ["nodejs_compat"]
+compatibility_flags = ["nodejs_compat", "nodejs_compat_populate_process_env"]
 workers_dev = true
 
 [assets]
