@@ -2,7 +2,7 @@
 // Object). Mirrors server/index.js routes exactly so the existing PWA UI
 // works unchanged; the Node/Express host remains for local/Render use.
 import {
-  db, createConversation, appendMessage, getMessages, createRun, getRun,
+  db, ensureSchema, createConversation, appendMessage, getMessages, createRun, getRun,
   listConversations, markConversationRead, listRuns, emitEvent, onRunEvent, onRunMessage,
   getActiveRunForConversation, getActivePersistentRuns
 } from '../server/db.js';
@@ -133,7 +133,13 @@ async function withWorkspace(conversationId, callback) {
   }
 }
 
+export { ensureSchema };
+
 export function bootBackground() {
+  // Every DO instance boot: schema + encrypted secrets may belong to a
+  // newer instance/storage than the cached module state.
+  ensureSchema();
+  loadEncryptedSecrets();
   restartPersistentRuns(getActivePersistentRuns);
   startIdleAutoPause();
 }

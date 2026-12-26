@@ -9,15 +9,16 @@ export const onRunMessage = (listener) => { runEventEmitter.on('message', listen
 
 // Hosts:
 // - Node (Render/local): better-sqlite3 file, snapshotted to Supabase.
-// - Cloudflare Workers: the Durable Object injects a synchronous SQLite
-//   adapter (ctx.storage.sql) as globalThis.__AGENTFORGE_DB_ADAPTER__
-//   before importing this module; writes schedule a Supabase JSON snapshot
-//   via adapter.onWrite. Same schema/SQL either way.
-const injectedAdapter = globalThis.__AGENTFORGE_DB_ADAPTER__ || null;
-let rawDb;
-if (injectedAdapter) {
-  rawDb = injectedAdapter;
-} else {
+// - Cloudflare Workers: each Durable Object instance injects a synchronous
+//   SQLite adapter (ctx.storage.sql) as globalThis.__AGENTFORGE_DB_ADAPTER__.
+//   It must be resolved on every operation, never captured at import time:
+//   module state can outlive a DO instance in an isolate, and using the old
+//   instance's SqlStorage throws "Cannot perform I/O on behalf of a
+//   different Durable Object" (Worker error 1101). Writes schedule a
+//   Supabase JSON snapshot via adapter.onWrite. Same schema/SQL either way.
+const currentAdapter = () => globalThis.__AGENTFORGE_DB_ADAPTER__ || null;
+let rawDb = null;
+if (!currentAdapter()) {
   const [{ default: Database }, fs, path] = await Promise.all([
     import('better-sqlite3'), import('node:fs'), import('node:path')
   ]);
@@ -29,18 +30,26 @@ if (injectedAdapter) {
   rawDb.pragma('foreign_keys = ON');
   rawDb.pragma('busy_timeout = 5000');
 }
-export const isDurableObjectDb = Boolean(injectedAdapter);
+export const isDurableObjectDb = Boolean(currentAdapter());
+
+const activeDb = () => {
+  const adapter = currentAdapter();
+  if (adapter) return adapter;
+  if (!rawDb) throw new Error('Database adapter is not configured for this Durable Object instance.');
+  return rawDb;
+};
 
 // Keep SQLite as the fast single-instance working cache; snapshots are durably stored in private Supabase Storage.
-export const db = new Proxy(rawDb, {
-  get(target, property) {
+export const db = new Proxy({}, {
+  get(_target, property) {
     if (property === 'prepare') return (...args) => {
-      const statement = target.prepare(...args);
+      const adapter = currentAdapter();
+      const statement = activeDb().prepare(...args);
       return new Proxy(statement, {
         get(inner, key) {
           if (key === 'run') return (...params) => {
             const result = inner.run(...params);
-            if (injectedAdapter) injectedAdapter.onWrite?.();
+            if (adapter) adapter.onWrite?.();
             else scheduleDatabaseSnapshot();
             return result;
           };
@@ -50,15 +59,20 @@ export const db = new Proxy(rawDb, {
       });
     };
     if (property === 'exec') return (...args) => {
-      const result = target.exec(...args);
-      if (injectedAdapter) injectedAdapter.onWrite?.();
+      const adapter = currentAdapter();
+      const result = activeDb().exec(...args);
+      if (adapter) adapter.onWrite?.();
       return result;
     };
+    const target = activeDb();
     const value = Reflect.get(target, property, target);
     return typeof value === 'function' ? value.bind(target) : value;
   }
 });
 
+// Idempotent; called at import and again on every DO boot, because a
+// cached module must not assume a previous instance created the schema.
+export function ensureSchema() {
 db.exec(`
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY,
@@ -137,6 +151,8 @@ if (!conversationColumns.has('daytona_session_id')) db.exec('ALTER TABLE convers
 if (!conversationColumns.has('last_read_at')) db.exec('ALTER TABLE conversations ADD COLUMN last_read_at TEXT');
 if (!conversationColumns.has('last_read_message_id')) db.exec('ALTER TABLE conversations ADD COLUMN last_read_message_id TEXT');
 if (!conversationColumns.has('last_read_seq')) db.exec('ALTER TABLE conversations ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0');
+}
+ensureSchema();
 
 const now = () => new Date().toISOString();
 export const createId = () => crypto.randomUUID();
@@ -286,4 +302,4 @@ export function getRunEventsAfter(runId, after = 0) {
   return listEvents(runId, after, 1000);
 }
 
-if (!injectedAdapter) startDatabasePersistence(rawDb);
+if (!currentAdapter()) startDatabasePersistence(rawDb);

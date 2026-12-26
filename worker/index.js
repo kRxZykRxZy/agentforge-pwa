@@ -57,15 +57,29 @@ export class AgentForge extends DurableObject {
     this.ready = this.init();
   }
 
+  async ensureReady() {
+    try {
+      await this.ready;
+    } catch (error) {
+      // A failed boot must not poison this instance forever.
+      console.error('AgentForge boot failed, retrying:', error?.message || error);
+      this.ready = this.init();
+      await this.ready;
+    }
+  }
+
   async init() {
     // Expose Worker vars/secrets to the shared server modules, which read
     // process.env (nodejs_compat also populates it; this is belt+braces
     // and picks up secrets saved later via Tools > Secrets).
     for (const [key, value] of Object.entries(this.env)) {
-      if (typeof value === 'string' && process.env[key] === undefined) process.env[key] = value;
+      // Always refresh: cached module/process state can hold stale secrets
+      // from a previous DO instance or pre-secret deployment.
+      if (typeof value === 'string') process.env[key] = value;
     }
     globalThis.__AGENTFORGE_DB_ADAPTER__ = createSqlAdapter(this.ctx, () => this.markSnapshotDirty());
     this.app = await import('./app.js');
+    this.app.ensureSchema();
     await this.restoreFromSupabase();
     this.app.bootBackground();
     await this.scheduleAlarm();
@@ -139,8 +153,8 @@ export class AgentForge extends DurableObject {
   }
 
   async alarm() {
-    await this.ready;
     try {
+      await this.ensureReady();
       this.app.watchdog();
       await this.flushSnapshot();
     } catch (error) {
@@ -157,7 +171,20 @@ export class AgentForge extends DurableObject {
   }
 
   async fetch(request) {
-    await this.ready;
+    try {
+      return await this.handleFetch(request);
+    } catch (error) {
+      // Never surface an opaque Worker 1101 for an app/DO failure.
+      console.error('AgentForge request failed:', error?.stack || error?.message || error);
+      return Response.json(
+        { error: 'AgentForge backend error.', detail: String(error?.message || error).slice(0, 500) },
+        { status: 500, headers: { 'cache-control': 'no-store' } }
+      );
+    }
+  }
+
+  async handleFetch(request) {
+    await this.ensureReady();
     const url = new URL(request.url);
     if (url.pathname === '/ws') {
       if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
@@ -178,7 +205,7 @@ export class AgentForge extends DurableObject {
   // Hibernation API: sockets accepted via ctx.acceptWebSocket deliver
   // messages here after eviction; live sockets use app listeners.
   async webSocketMessage(socket, message) {
-    await this.ready;
+    await this.ensureReady();
     try {
       const parsed = JSON.parse(message);
       if (parsed.type === 'subscribe' && typeof parsed.runId === 'string') {
