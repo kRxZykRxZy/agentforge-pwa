@@ -20,6 +20,7 @@ import { getConversationEnvironment, listWorkspaceFiles, readWorkspaceFile, writ
 import { toolCatalog, secretStatus } from './tools.js';
 import { normalizeMcpServer, publicMcpServer, testMcpServer } from './mcp.js';
 import { integrationSecretStatus, saveEncryptedSecret, deleteEncryptedSecret, loadEncryptedSecrets, integrationAction } from './integrations.js';
+import { addMemory, listMemory, readMemory, searchMemory, updateMemory, deleteMemory } from './memory.js';
 loadEncryptedSecrets();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -394,6 +395,30 @@ app.post('/api/mcp-servers', (req,res)=>{try{const data=normalizeMcpServer(req.b
 app.patch('/api/mcp-servers/:id', (req,res)=>{const row=db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(req.params.id);if(!row)return res.status(404).json({error:'MCP server not found.'});try{const data=normalizeMcpServer({name:req.body?.name??row.name,url:req.body?.url??row.url,headers:req.body?.headers??JSON.parse(row.headers_json||'{}'),enabled:req.body?.enabled??Boolean(row.enabled)});db.prepare('UPDATE mcp_servers SET name=?,url=?,headers_json=?,enabled=?,updated_at=? WHERE id=?').run(data.name,data.url,JSON.stringify(data.headers),data.enabled,new Date().toISOString(),row.id);res.json({server:publicMcpServer(db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(row.id))})}catch(e){res.status(400).json({error:e.message})}});
 app.delete('/api/mcp-servers/:id', (req,res)=>{const r=db.prepare('DELETE FROM mcp_servers WHERE id=?').run(req.params.id);res.status(r.changes?200:404).json(r.changes?{ok:true}:{error:'MCP server not found.'})});
 app.post('/api/mcp-servers/:id/test', async(req,res)=>{const row=db.prepare('SELECT * FROM mcp_servers WHERE id=?').get(req.params.id);if(!row)return res.status(404).json({error:'MCP server not found.'});try{const result=await testMcpServer({url:row.url,headers:JSON.parse(row.headers_json||'{}')});db.prepare('UPDATE mcp_servers SET last_status=?,last_tools_json=?,last_tested_at=?,updated_at=? WHERE id=?').run('connected',JSON.stringify(result.tools),new Date().toISOString(),new Date().toISOString(),row.id);res.json(result)}catch(e){db.prepare('UPDATE mcp_servers SET last_status=?,last_tested_at=?,updated_at=? WHERE id=?').run('error: '+e.message.slice(0,240),new Date().toISOString(),new Date().toISOString(),row.id);res.status(502).json({error:e.message})}});
+
+app.get('/api/memory', (req, res) => {
+  try {
+    const query = String(req.query.q || req.query.query || '').trim();
+    const options = { kind: req.query.kind || null, limit: req.query.limit || 100, offset: req.query.offset || 0 };
+    res.json(query ? searchMemory(query, options) : listMemory(options));
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+app.post('/api/memory', (req, res) => {
+  try { res.status(201).json(addMemory(req.body || {}, { source: 'ui' })); }
+  catch (e) { res.status(400).json({ error: e.message }); }
+});
+app.get('/api/memory/:id', (req, res) => {
+  try { res.json(readMemory(req.params.id)); }
+  catch (e) { res.status(404).json({ error: e.message }); }
+});
+app.patch('/api/memory/:id', (req, res) => {
+  try { res.json(updateMemory(req.params.id, req.body || {})); }
+  catch (e) { res.status(400).json({ error: e.message }); }
+});
+app.delete('/api/memory/:id', (req, res) => {
+  try { res.json(deleteMemory(req.params.id)); }
+  catch (e) { res.status(404).json({ error: e.message }); }
+});
 
 app.get('/api/tools', (_req, res) => res.json({ tools: toolCatalog(), secrets: integrationSecretStatus() }));
 app.get('/api/integrations', (_req,res)=>res.json({secrets:integrationSecretStatus()}));

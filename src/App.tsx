@@ -15,6 +15,7 @@ type View = 'workspace' | 'tools' | 'environments' | 'settings';
 type ToolTab = 'tools' | 'files' | 'terminal' | 'preview' | 'usage' | 'memory' | 'github' | 'supabase' | 'cloudflare' | 'render' | 'secrets' | 'mcps';
 type ToolInfo = { name: string; description: string; parameters: string[]; required: string[] };
 type SecretInfo = { name: string; label: string; configured: boolean; source?: string | null; masked?: string | null };
+type MemoryItem = { id: string; kind: string; title: string; body: string; tags?: string[]; source?: string | null; created_at?: string; updated_at?: string };
 type McpServer = { id: string; name: string; url: string; enabled: boolean; headerNames: string[]; last_status?: string | null; last_tested_at?: string | null; tools: Array<{name:string;description:string}> };
 type ChatFilter = 'all' | 'running' | 'persistent' | 'favourites';
 type RunStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'awaiting_approval';
@@ -174,8 +175,10 @@ function App() {
   const [terminalOutput, setTerminalOutput] = useState('');
   const [terminalRunning, setTerminalRunning] = useState(false);
   const [previewUrl, setPreviewUrl] = useState(() => localStorage.getItem('agentforge:previewUrl') || '');
-  const [memoryItems, setMemoryItems] = useState<Array<{id:string;kind:string;title:string;body:string}>>(() => { try { return JSON.parse(localStorage.getItem('agentforge:memorySkills') || '[]'); } catch { return []; } });
-  const [memoryTitle, setMemoryTitle] = useState(''); const [memoryBody, setMemoryBody] = useState(''); const [memoryKind, setMemoryKind] = useState('Memory');
+  const [memoryItems, setMemoryItems] = useState<MemoryItem[]>([]);
+  const [memoryTitle, setMemoryTitle] = useState(''); const [memoryBody, setMemoryBody] = useState(''); const [memoryKind, setMemoryKind] = useState('memory');
+  const [memoryTags, setMemoryTags] = useState(''); const [memorySearch, setMemorySearch] = useState('');
+  const [memoryLoading, setMemoryLoading] = useState(false); const [memoryBusy, setMemoryBusy] = useState(false);
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [mcpName, setMcpName] = useState(''); const [mcpUrl, setMcpUrl] = useState(''); const [mcpHeaders, setMcpHeaders] = useState('{}');
   const [mcpBusy, setMcpBusy] = useState<string | null>(null);
@@ -278,7 +281,41 @@ function App() {
     } catch (err) { setTerminalOutput('$ ' + command + '\n' + (err instanceof Error ? err.message : 'Command failed.')); }
     finally { setTerminalRunning(false); }
   };
-  const saveMemoryItems = (items: typeof memoryItems) => { setMemoryItems(items); localStorage.setItem('agentforge:memorySkills', JSON.stringify(items)); };
+  const loadMemory = useCallback(async (query = '') => {
+    setMemoryLoading(true);
+    try {
+      // One-time migration of the old device-local list into server memory.
+      if (!localStorage.getItem('agentforge:memoryMigrated')) {
+        try {
+          const local = JSON.parse(localStorage.getItem('agentforge:memorySkills') || '[]') as Array<{kind?:string;title?:string;body?:string}>;
+          for (const item of local) {
+            if (item?.title && item?.body) await jsonFetch('/api/memory', { method: 'POST', body: JSON.stringify({ kind: String(item.kind || 'memory').toLowerCase(), title: item.title, body: item.body }) }).catch(() => undefined);
+          }
+        } catch { /* nothing local to migrate */ }
+        localStorage.setItem('agentforge:memoryMigrated', '1');
+        localStorage.removeItem('agentforge:memorySkills');
+      }
+      const result = await jsonFetch<{ items: MemoryItem[] }>('/api/memory?limit=200' + (query.trim() ? '&q=' + encodeURIComponent(query.trim()) : ''));
+      setMemoryItems(result.items);
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not load memory.'); }
+    finally { setMemoryLoading(false); }
+  }, []);
+  const addMemoryItem = async () => {
+    if (!memoryBody.trim() && !memoryTitle.trim()) return;
+    setMemoryBusy(true);
+    try {
+      await jsonFetch('/api/memory', { method: 'POST', body: JSON.stringify({ kind: memoryKind, title: memoryTitle.trim(), body: memoryBody.trim() || memoryTitle.trim(), tags: memoryTags }) });
+      setMemoryTitle(''); setMemoryBody(''); setMemoryTags('');
+      await loadMemory(memorySearch);
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not save memory.'); }
+    finally { setMemoryBusy(false); }
+  };
+  const deleteMemoryItem = async (item: MemoryItem) => {
+    setMemoryBusy(true);
+    try { await jsonFetch('/api/memory/' + encodeURIComponent(item.id), { method: 'DELETE' }); setMemoryItems(old => old.filter(x => x.id !== item.id)); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Could not delete memory.'); }
+    finally { setMemoryBusy(false); }
+  };
   const addMcpServer = async () => {
     setMcpBusy('new');
     try {
@@ -748,7 +785,7 @@ function App() {
     setView(next); setMobileNav(false);
     if (next === 'workspace') setMobilePane('list');
     if (next === 'environments') loadEnvironments();
-    if (next === 'tools') { loadRuns().catch(() => undefined); loadTree(); loadToolsPage(); if (conversationId) loadContextUsage(conversationId); }
+    if (next === 'tools') { loadRuns().catch(() => undefined); loadTree(); loadToolsPage(); loadMemory(); if (conversationId) loadContextUsage(conversationId); }
   };
 
   return (
@@ -865,7 +902,7 @@ function App() {
           <section className="tools-page">
             <div className="tools-subtabs" role="tablist" aria-label="Tools sections">
               {([['tools','Tools',Wrench],['files','Files',Folder],['terminal','Terminal',Terminal],['preview','Preview',Eye],['usage','Usage',BarChart3],['memory','Memory/Skills',Brain],['github','GitHub',Github],['supabase','Supabase',Database],['cloudflare','Cloudflare',Cloud],['render','Render',Rocket],['secrets','Secrets',KeyRound],['mcps','MCPs',PlugZap]] as Array<[ToolTab,string,typeof Wrench]>).map(([key,label,Icon]) => (
-                <button key={key} role="tab" aria-selected={toolTab===key} className={toolTab===key?'active':''} onClick={() => { setToolTab(key); if (key==='files') loadTree(); if (key==='usage') { loadRuns().catch(()=>undefined); if (conversationId) loadContextUsage(conversationId); } }}>{<Icon size={15} />}{label}</button>
+                <button key={key} role="tab" aria-selected={toolTab===key} className={toolTab===key?'active':''} onClick={() => { setToolTab(key); if (key==='files') loadTree(); if (key==='usage') { loadRuns().catch(()=>undefined); if (conversationId) loadContextUsage(conversationId); } if (key==='memory') loadMemory(memorySearch); }}>{<Icon size={15} />}{label}</button>
               ))}
             </div>
             {toolTab === 'tools' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">AGENT TOOLS</div><h1>Tools</h1><p>Tools available to Agent and Persistent runs in the current sandbox.</p></div><button className="secondary-button" onClick={loadToolsPage}><RefreshCw size={15} /> Refresh</button></div>
@@ -909,15 +946,28 @@ function App() {
             </div>
           </section>
             </div>}
-            {toolTab === 'memory' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">MEMORY / SKILLS</div><h1>Memory/Skills</h1><p>Saved on this device for reuse in prompts.</p></div></div>
-              <form className="memory-form" onSubmit={e=>{e.preventDefault();if(!memoryTitle.trim())return;saveMemoryItems([{id:Date.now().toString(),kind:memoryKind,title:memoryTitle.trim(),body:memoryBody.trim()},...memoryItems]);setMemoryTitle('');setMemoryBody('');}}>
-                <select value={memoryKind} onChange={e=>setMemoryKind(e.target.value)}><option>Memory</option><option>Skill</option></select>
-                <input value={memoryTitle} onChange={e=>setMemoryTitle(e.target.value)} placeholder="Title" />
-                <textarea value={memoryBody} onChange={e=>setMemoryBody(e.target.value)} placeholder="Fact, instruction or reusable workflow…" />
-                <button className="primary-button">Save</button>
+            {toolTab === 'memory' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">MEMORY / SKILLS</div><h1>Memory</h1><p>Persistent list shared with the agent across chats. The agent can add, read and search it with memory_add / memory_read / memory_search.</p></div><button className="secondary-button" onClick={()=>loadMemory(memorySearch)}><RefreshCw size={15} /> Refresh</button></div>
+              <form className="terminal-form memory-search" onSubmit={e=>{e.preventDefault();loadMemory(memorySearch);}}>
+                <Search size={16} />
+                <input value={memorySearch} onChange={e=>setMemorySearch(e.target.value)} placeholder="Search memory…" />
+                <button className="secondary-button" type="submit">Search</button>
+                {memorySearch && <button className="secondary-button" type="button" onClick={()=>{setMemorySearch('');loadMemory('');}}>Clear</button>}
               </form>
-              <div className="tool-grid">{memoryItems.map(item=><article className="tool-card" key={item.id}><div className="tool-card-head"><Brain size={16} /><strong>{item.title}</strong><span>{item.kind}</span></div><p>{item.body}</p><div className="tool-card-actions"><button className="secondary-button" onClick={()=>{setPrompt((item.kind==='Skill'?'Use this skill:\n':'Remember:\n')+item.title+'\n'+item.body);setView('workspace');setMobilePane('chat');}}>Use in chat</button><button className="danger-button" onClick={()=>saveMemoryItems(memoryItems.filter(x=>x.id!==item.id))}><Trash2 size={14} /> Delete</button></div></article>)}</div>
-              {!memoryItems.length && <div className="empty-state"><Brain size={25} /><h3>No memory/skills yet</h3></div>}
+              <form className="memory-form" onSubmit={e=>{e.preventDefault();addMemoryItem();}}>
+                <select value={memoryKind} onChange={e=>setMemoryKind(e.target.value)}><option value="memory">Memory</option><option value="skill">Skill</option></select>
+                <input value={memoryTitle} onChange={e=>setMemoryTitle(e.target.value)} placeholder="Title" />
+                <textarea value={memoryBody} onChange={e=>setMemoryBody(e.target.value)} placeholder="Fact, preference, decision or reusable workflow…" />
+                <input value={memoryTags} onChange={e=>setMemoryTags(e.target.value)} placeholder="Tags (comma separated)" />
+                <button className="primary-button" disabled={memoryBusy || (!memoryTitle.trim() && !memoryBody.trim())}>{memoryBusy ? 'Saving…' : 'Add to memory'}</button>
+              </form>
+              <div className="memory-list">{memoryItems.map(item=><article className="memory-row" key={item.id}>
+                <div className="memory-row-head"><Brain size={16} /><strong>{item.title}</strong><span className="memory-kind">{item.kind}</span>{item.source && <span className="memory-source">{item.source}</span>}</div>
+                <p>{item.body}</p>
+                {!!item.tags?.length && <div className="memory-tags">{item.tags.map(tag=><span key={tag}>{tag}</span>)}</div>}
+                <div className="tool-card-actions"><button className="secondary-button" onClick={()=>{setPrompt((item.kind==='skill'?'Use this skill:\n':'Remember:\n')+item.title+'\n'+item.body);setView('workspace');setMobilePane('chat');}}>Use in chat</button><button className="danger-button" disabled={memoryBusy} onClick={()=>deleteMemoryItem(item)}><Trash2 size={14} /> Delete</button></div>
+              </article>)}</div>
+              {memoryLoading && <div className="empty-state"><Brain size={25} /><h3>Loading memory…</h3></div>}
+              {!memoryLoading && !memoryItems.length && <div className="empty-state"><Brain size={25} /><h3>{memorySearch ? 'No matches' : 'No memory yet'}</h3><p>Add one above, or ask the agent to remember something.</p></div>}
             </div>}
             {toolTab === 'github' && <div className="tools-content"><div className="page-title-row"><div><div className="eyebrow">GITHUB / GIT</div><h1>GitHub</h1><p>Inspect the current sandbox repository.</p></div></div>
               <form className="memory-form" onSubmit={e=>{e.preventDefault();saveSecret();}}><select value={secretName} onChange={e=>setSecretName(e.target.value)}><option>GITHUB_TOKEN</option></select><input type="password" value={secretValue} onChange={e=>setSecretValue(e.target.value)} placeholder="GitHub token (encrypted, never shown)" /><button className="primary-button">Save encrypted</button></form>

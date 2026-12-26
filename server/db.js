@@ -95,6 +95,12 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
   enabled INTEGER NOT NULL DEFAULT 1, last_status TEXT, last_tools_json TEXT, last_tested_at TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS memory_items (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'memory', title TEXT NOT NULL, body TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]', source TEXT, conversation_id TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_items_kind_updated ON memory_items(kind, updated_at DESC);
 `);
 
 const runColumns = new Set(db.prepare('PRAGMA table_info(runs)').all().map((column) => column.name));

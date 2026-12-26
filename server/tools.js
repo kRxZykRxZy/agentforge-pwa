@@ -92,6 +92,8 @@ export async function searchWeb(query, maxResults, signal, runner = execFileAsyn
   };
 }
 import { integrationAction } from './integrations.js';
+import { applyUnifiedDiff } from './edit-file.js';
+import { addMemory, listMemory, readMemory, searchMemory } from './memory.js';
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
 export const TOOL_DEFINITIONS = [
@@ -121,6 +123,64 @@ export const TOOL_DEFINITIONS = [
       name: 'write_file',
       description: 'Create or replace a UTF-8 text file in the shared Daytona /workspace, creating parent directories as needed. File size limit is 1 MB.',
       parameters: obj({ path: { type: 'string', description: 'Workspace-relative path.' }, content: { type: 'string', description: 'Complete file content.' } }, ['path', 'content'])
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'edit_file',
+      description: 'Edit an existing UTF-8 text file in the shared Daytona /workspace by applying a unified diff. Prefer this over write_file for changes to existing files: send only the diff, not the whole file. Context and removed lines are verified exactly; if the diff does not apply, re-read the file and regenerate it. Example diff: "@@ -3,3 +3,3 @@\\n const a = 1;\\n-const b = 2;\\n+const b = 3;\\n const c = 4;".',
+      parameters: obj({
+        path: { type: 'string', description: 'Workspace-relative path of the existing file.' },
+        diff: { type: 'string', description: 'Unified diff with @@ -oldStart,oldCount +newStart,newCount @@ hunks. Lines start with space (context), - (remove) or + (add). ---/+++ file headers are optional.' }
+      }, ['path', 'diff'])
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_add',
+      description: 'Save an item to persistent AgentForge memory (a list shared across all conversations and surviving restarts). Use for durable user preferences, project facts, decisions and reusable skills/workflows. Never store secrets, API keys or passwords.',
+      parameters: obj({
+        content: { type: 'string', description: 'The fact, preference, decision or workflow to remember.' },
+        title: { type: 'string', description: 'Short title; derived from content if omitted.' },
+        kind: { type: 'string', enum: ['memory', 'skill'], description: 'memory for facts/preferences, skill for reusable workflows. Defaults to memory.' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Optional tags for later search.' }
+      }, ['content'])
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_read',
+      description: 'Read persistent memory. With no id/title, returns the memory list (most recently updated first). With an id or exact title, returns that one item.',
+      parameters: obj({
+        id: { type: 'string', description: 'Optional memory item id or exact title.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'List size when no id is given; defaults to 50.' }
+      })
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_search',
+      description: 'Search persistent memory/skills by keywords (title, tags and body). Use at the start of a task to recall relevant preferences, project facts and skills.',
+      parameters: obj({
+        query: { type: 'string', description: 'Keywords to search for.' },
+        kind: { type: 'string', enum: ['memory', 'skill'], description: 'Optional kind filter.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum results; defaults to 20.' }
+      }, ['query'])
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_list',
+      description: 'List persistent memory/skill items, most recently updated first.',
+      parameters: obj({
+        kind: { type: 'string', enum: ['memory', 'skill'], description: 'Optional kind filter.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum items; defaults to 50.' }
+      })
     }
   },
   {
@@ -231,7 +291,7 @@ export function secretStatus(env = process.env) {
 }
 
 export async function executeTool(name, args, signal, onOutput, environment) {
-  if (!environment && !['search_web','http_get','supabase_api','cloudflare_pages_api','render_api','github_api'].includes(name)) {
+  if (!environment && !['search_web','http_get','supabase_api','cloudflare_pages_api','render_api','github_api','memory_add','memory_read','memory_search','memory_list'].includes(name)) {
     throw new Error('This tool requires an active Daytona conversation workspace.');
   }
   switch (name) {
@@ -246,6 +306,28 @@ export async function executeTool(name, args, signal, onOutput, environment) {
       return readWorkspaceFile(environment, args.path);
     case 'write_file':
       return writeWorkspaceFile(environment, args.path, args.content);
+    case 'edit_file': {
+      const current = await readWorkspaceFile(environment, args.path);
+      const edited = applyUnifiedDiff(current.content, args.diff);
+      if (edited.content === current.content) throw new Error('Diff produced no change to the file.');
+      const written = await writeWorkspaceFile(environment, current.path, edited.content);
+      return {
+        ok: true, path: current.path, hunks: edited.hunks,
+        additions: edited.additions, deletions: edited.deletions, bytes: written.bytes,
+        diff: String(args.diff).slice(0, 12000)
+      };
+    }
+    case 'memory_add':
+      return addMemory(
+        { kind: args.kind, title: args.title, content: args.content ?? args.body, tags: args.tags },
+        { source: 'agent', conversationId: environment?.conversationId || null }
+      );
+    case 'memory_read':
+      return readMemory(args.id || args.title || null, { limit: args.limit || 50 });
+    case 'memory_search':
+      return searchMemory(args.query, { kind: args.kind || null, limit: args.limit || 20 });
+    case 'memory_list':
+      return listMemory({ kind: args.kind || null, limit: args.limit || 50 });
     case 'list_files':
       return listWorkspaceFiles(environment, args.path || '.', args.depth || 4);
     case 'search_files':

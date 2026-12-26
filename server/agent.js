@@ -12,10 +12,6 @@ import { randomUUID, createHash } from 'node:crypto';
 import { getConversationEnvironment, pauseConversationSandbox, terminateConversationCommands } from './daytona.js';
 import { enqueueFreeInference, freeInferenceQueueStats } from './freeinference-queue.js';
 import { parsePlanSteps, normaliseTodos , filterChatModels } from './features.js';
-import {
-  classifyNoToolResponse, concreteDirective, correctiveNudge,
-  MAX_PROSE_CYCLES, MAX_PROSE_NUDGES_PER_TURN
-} from './prose-loop.js';
 
 export { freeInferenceQueueStats };
 
@@ -55,6 +51,8 @@ WORKSPACE
 - The backend resumes the same sandbox when a new question arrives, and pauses it after a run finishes. Chat mode has no sandbox.
 - You have Bash, Node.js, npm, Git, Python 3 and common Unix tools through shell_exec.
 - You can inspect, create, edit, build, test and run files. Use the dedicated file and Git tools when convenient.
+- Prefer edit_file with a unified diff for changes to existing files (send only the diff); use write_file for new files or full rewrites. Read the file first so diff context matches exactly.
+- Persistent memory is a shared list across conversations: use memory_search/memory_read at the start of a task to recall relevant user preferences, project facts and skills, and memory_add to save durable facts, decisions and reusable workflows. Never store secrets in memory.
 - NEVER run a server, tunnel, watcher or REPL in the foreground in shell_exec: it blocks the single shared shell session and every later command times out. Start long-running processes in the background instead, e.g. nohup npm start > /tmp/app.log 2>&1 & echo $!, then poll the log/port with separate short commands.
 - You may delegate focused tasks with spawn_subagent. Subagents share this exact sandbox and workspace; they cannot create nested subagents.
 - Use search_web for external web research and current facts; cite result URLs in your final response. Use http_get when you need to inspect a specific URL.
@@ -68,7 +66,6 @@ WORKING RULES
 - Prefer complete, maintainable implementations over placeholders. Add or update documentation when useful.
 - Use JSON arguments that conform exactly to each tool schema. Never wrap arguments in markdown fences.
 - Keep tool calls purposeful. Never expose secrets, tokens, environment variables or credential files in responses.
-- NEVER end a turn with an announcement ("I'll create...", "Let me check...", "Now I'll build...") and no tool call. If you say you will do something, the same response must include the tool call that starts it. A final prose summary is only allowed after tool evidence (files written, commands/tests run) exists in this turn.
 - Ask for clarification only when an essential decision cannot be safely inferred. Otherwise make a reasonable engineering choice and state it.
 - When the task is complete, summarise what changed, files touched, tests run and remaining caveats.`;
 
@@ -79,7 +76,7 @@ const persistentReviewerPrompt = `You are the persistent-work supervisor for an 
 Return ONLY a JSON object with this exact shape:
 {"status":"continue"|"complete","findings":["..."],"next_instruction":"...","confidence":0.0}
 
-Choose complete only when the requested goal is genuinely satisfied, relevant checks have passed, and no meaningful next action remains. Otherwise choose continue. next_instruction MUST be concrete and executable, never generic ("continue", "improve", "check the workspace"): it must name the exact first tool call and a specific file path or shell command, in this form: "FIRST TOOL CALL: write_file path=\"src/example.ts\" with ...; then shell_exec command=\"npm test\" and fix failures." Name the exact file to create/edit or the exact command to run, based on the evidence. Look for missing edge cases, tests, documentation, integration problems, regressions, runtime behaviour and unverified claims. Do not ask the executor to repeat work that is already evidenced. A persistent run has a user-defined deadline; stop once the goal is actually complete rather than manufacturing pointless work.`;
+Choose complete only when the requested goal is genuinely satisfied, relevant checks have passed, and no meaningful next action remains. Otherwise choose continue. next_instruction should be concrete and useful, naming relevant files or commands where helpful. Look for missing edge cases, tests, documentation, integration problems, regressions, runtime behaviour and unverified claims. Do not ask the executor to repeat work that is already evidenced. A persistent run has a user-defined deadline; stop once the goal is actually complete rather than manufacturing pointless work.`;
 
 function decodeMessages(rows) {
   return rows.map((row) => {
@@ -99,7 +96,7 @@ function safeJson(value, max = 10000) {
 
 const lastRequestByScope = new Map();
 
-async function streamCompletionQueued({ model, messages, tools, responseFormat, signal, onToken, reasoningLevel, cacheScope, toolChoice }) {
+async function streamCompletionQueued({ model, messages, tools, responseFormat, signal, onToken, reasoningLevel, cacheScope }) {
   const client = getClient();
   // Fixed parameter/key order and canonical messages/tools every request:
   // the prompt prefix (system + tools + history) must be byte-identical
@@ -107,7 +104,7 @@ async function streamCompletionQueued({ model, messages, tools, responseFormat, 
   const params = { model, messages: canonicalMessages(messages) };
   if (tools?.length) {
     params.tools = canonicalTools(tools);
-    params.tool_choice = toolChoice === 'required' ? 'required' : 'auto';
+    params.tool_choice = 'auto';
     params.parallel_tool_calls = true;
   }
   if (responseFormat) params.response_format = responseFormat;
@@ -261,24 +258,6 @@ async function waitWhilePaused(runId, signal) {
 const subagentSystemPrompt = `You are a focused AgentForge subagent. Complete only the task assigned by the parent agent. You share the parent's persistent Daytona sandbox, /workspace filesystem, shell session and Git state. Inspect existing files before editing and avoid overwriting unrelated work. Use tools to make and verify concrete progress. You cannot create or delegate to other agents. Return a concise summary with files changed, checks run and any remaining issues.`;
 const subagentTools = TOOL_DEFINITIONS.filter((tool) => !['spawn_subagent', 'update_todo'].includes(tool.function?.name));
 
-// Some FreeInference backends reject tool_choice:"required". If that
-// happens before any token streamed, retry once with "auto" — the
-// corrective directive in the prompt still forces the next action, and
-// the announcement detector catches another prose-only reply.
-async function streamWithToolChoice(options) {
-  let streamed = false;
-  const onToken = options.onToken
-    ? (token) => { streamed = true; options.onToken(token); }
-    : undefined;
-  try {
-    return await streamCompletion({ ...options, onToken });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (options.toolChoice !== 'required' || streamed || !/tool[_ ]choice/i.test(message)) throw error;
-    return streamCompletion({ ...options, toolChoice: 'auto', onToken: options.onToken });
-  }
-}
-
 async function runSubagent(run, task, model, signal, environment, parentToolCallId) {
   const subagentId = randomUUID();
   const messages = [
@@ -286,37 +265,23 @@ async function runSubagent(run, task, model, signal, environment, parentToolCall
     { role: 'user', content: task }
   ];
   let toolCallCount = 0;
-  let proseNudges = 0;
-  let lastAnnouncement = '';
-  let forceTool = true;
   emitEvent(run.id, 'subagent_start', { subagent_id: subagentId, parent_tool_call_id: parentToolCallId, task, model });
 
   try {
-    for (let step = 0; step < subagentToolLimit + MAX_PROSE_NUDGES_PER_TURN; step += 1) {
+    for (let step = 0; step < subagentToolLimit; step += 1) {
       if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) throw new Error('Subagent cancelled because the parent run stopped.');
       if (!(await waitWhilePaused(run.id, signal))) throw new Error('Subagent paused or cancelled with its parent run.');
-      const result = await streamWithToolChoice({
+      const result = await streamCompletion({
         model,
         messages,
         reasoningLevel: run.reasoning_level,
         tools: subagentTools,
-        toolChoice: forceTool ? 'required' : 'auto',
         cacheScope: `subagent:${subagentId}`,
         signal,
         onToken: (token) => emitEvent(run.id, 'subagent_token', { subagent_id: subagentId, token, model })
       });
-      forceTool = false;
       messages.push(canonicalMessage({ role: 'assistant', content: result.content || '', reasoning_content: result.reasoningContent || '', ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}) }));
       if (!result.toolCalls.length) {
-        const verdict = classifyNoToolResponse(result.content, lastAnnouncement);
-        if (verdict.stuck && proseNudges < MAX_PROSE_NUDGES_PER_TURN) {
-          proseNudges += 1;
-          lastAnnouncement = result.content || lastAnnouncement;
-          emitEvent(run.id, 'prose_loop', { subagent_id: subagentId, reason: verdict.reason, attempt: proseNudges, similarity: verdict.similarity });
-          messages.push(canonicalMessage({ role: 'user', content: correctiveNudge({ content: result.content, reason: verdict.reason, attempt: proseNudges }) }));
-          forceTool = true;
-          continue;
-        }
         const finalText = result.content || 'Subagent finished without a text response.';
         emitEvent(run.id, 'subagent_complete', { subagent_id: subagentId, parent_tool_call_id: parentToolCallId, tool_calls: toolCallCount, result: safeJson(finalText, 6000) });
         return { subagent_id: subagentId, task, result: finalText, tool_calls: toolCallCount, success: true };
@@ -362,34 +327,27 @@ async function runSubagent(run, task, model, signal, environment, parentToolCall
   }
 }
 
-async function executeAgentTurn(run, signal, cycle = 1, proseState = {}) {
+async function executeAgentTurn(run, signal, cycle = 1) {
   const model = run.executor_model;
-  const stats = { toolCalls: 0, proseNudges: 0, proseOnly: false, lastContent: '', reason: 'final' };
+  const stats = { toolCalls: 0, lastContent: '' };
   if (!(await waitWhilePaused(run.id, signal))) return stats;
   const environment = await getConversationEnvironment(run.conversation_id);
   let toolCallCount = 0;
   let subagentCount = subagentCounts.get(run.id) || 0;
-  // Persistent cycles must start by acting, not announcing: force a tool
-  // call on the first step of every cycle (and after any announcement).
-  // Agent turns start free but get forced after an announcement.
-  let forceTool = run.mode === 'persistent';
-  let lastAnnouncement = proseState.lastAnnouncement || '';
   const messages = loadConversationMessages(run.conversation_id, agentSystemPrompt, TOOL_DEFINITIONS);
-  for (let step = 0; step < maxToolCalls + MAX_PROSE_NUDGES_PER_TURN; step += 1) {
+  for (let step = 0; step < maxToolCalls; step += 1) {
     if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return stats;
     if (!(await waitWhilePaused(run.id, signal))) return stats;
     emitEvent(run.id, 'model_start', { model, cycle, step: step + 1, segment: `${cycle}:${step + 1}` });
-    const result = await streamWithToolChoice({
+    const result = await streamCompletion({
       model,
       messages,
       reasoningLevel: run.reasoning_level,
       tools: TOOL_DEFINITIONS,
-      toolChoice: forceTool ? 'required' : 'auto',
       cacheScope: `executor:${run.conversation_id}:${model}`,
       signal,
       onToken: (token) => emitEvent(run.id, 'token', { token, model, cycle, segment: `${cycle}:${step + 1}` })
     });
-    forceTool = false;
     if (result.usage) emitEvent(run.id, 'model_usage', { model, cycle, step: step + 1, ...result.usage });
     appendMessage({
       conversationId: run.conversation_id,
@@ -408,34 +366,10 @@ async function executeAgentTurn(run, signal, cycle = 1, proseState = {}) {
     }));
     stats.lastContent = result.content || '';
     if (!result.toolCalls.length) {
-      const verdict = classifyNoToolResponse(result.content, lastAnnouncement);
-      stats.reason = verdict.reason;
-      if (verdict.stuck && stats.proseNudges < MAX_PROSE_NUDGES_PER_TURN) {
-        // Announcement / repeated prose with no tool call: do not end
-        // the turn (that is what wasted whole persistent cycles).
-        // Reject it in-turn, name the exact next tool call, and force
-        // tool_choice:"required" on the retry.
-        stats.proseNudges += 1;
-        lastAnnouncement = result.content || lastAnnouncement;
-        proseState.lastAnnouncement = lastAnnouncement;
-        emitEvent(run.id, 'prose_loop', {
-          cycle, step: step + 1, reason: verdict.reason,
-          attempt: stats.proseNudges, similarity: verdict.similarity,
-          tool_calls_so_far: toolCallCount
-        });
-        const nudge = correctiveNudge({ content: result.content, reason: verdict.reason, attempt: stats.proseNudges });
-        appendMessage({ conversationId: run.conversation_id, runId: run.id, role: 'user', content: nudge });
-        messages.push(canonicalMessage({ role: 'user', content: nudge }));
-        forceTool = true;
-        continue;
-      }
       stats.toolCalls = toolCallCount;
-      stats.proseOnly = toolCallCount === 0;
       emitEvent(run.id, 'assistant_message', { content: result.content, model, cycle, segment: `${cycle}:${step + 1}` });
       return stats;
     }
-    lastAnnouncement = '';
-    proseState.lastAnnouncement = '';
 
       // Subagents in one step run in parallel (panel shows them side by
     // side); FreeInference model calls still serialize through the
@@ -511,7 +445,6 @@ async function executeAgentTurn(run, signal, cycle = 1, proseState = {}) {
   }
   emitEvent(run.id, 'limit', { message: `Reached the per-turn limit of ${maxToolCalls} tool calls. Ask a follow-up to continue.` });
   stats.toolCalls = toolCallCount;
-  stats.proseOnly = toolCallCount === 0;
   return stats;
 }
 
@@ -621,8 +554,6 @@ async function runPersistent(initialRun, signal) {
   const maximumEnd = Date.now() + maxPersistentHours * 3600000;
   const deadline = Math.min(hardEnd, maximumEnd);
   let cycle = Number(run.iteration || 0);
-  const proseState = { lastAnnouncement: '' };
-  let proseCycles = 0;
   emitEvent(run.id, 'persistent_started', {
     executor_model: run.executor_model,
     reviewer_model: run.reviewer_model,
@@ -641,38 +572,12 @@ async function runPersistent(initialRun, signal) {
       conversationId: run.conversation_id,
       runId: run.id,
       role: 'user',
-      content: `Persistent cycle ${cycle}. Continue working toward the original goal and the latest supervisor directive below. Your FIRST response this cycle MUST be a tool call (tool_choice is forced) — no announcement, plan recap or summary first. Make concrete progress, verify it with tools, and do not repeat completed work.`
+      content: `Persistent cycle ${cycle}. Continue working toward the original goal and the latest supervisor directive below. Make concrete progress, verify it with tools, and do not repeat completed work.`
     });
-    const turn = await executeAgentTurn({ ...run, iteration: cycle }, signal, cycle, proseState);
+    await executeAgentTurn({ ...run, iteration: cycle }, signal, cycle);
     if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return;
     if (!await waitWhilePaused(run.id, signal)) return;
 
-    if (turn?.proseOnly) {
-      // Announcement-only cycle: there is no new evidence, so do not
-      // waste a supervisor call or the between-cycle wait on it.
-      // Escalate immediately with a concrete forced first tool call,
-      // and stop the run rather than burn hours if it keeps happening.
-      proseCycles += 1;
-      emitEvent(run.id, 'prose_loop_cycle', { iteration: cycle, prose_cycles: proseCycles, reason: turn.reason, nudges: turn.proseNudges });
-      if (proseCycles >= MAX_PROSE_CYCLES) {
-        throw new Error(`Persistent executor produced ${proseCycles} consecutive announcement-only cycles with no tool calls, even with forced tool choice. Stopped instead of wasting further cycles — check the executor model supports tool calling, then restart the run.`);
-      }
-      let todos = [];
-      try { todos = JSON.parse(getRun(run.id)?.todo_json || '[]'); } catch { todos = []; }
-      appendMessage({
-        conversationId: run.conversation_id,
-        runId: run.id,
-        role: 'user',
-        content: concreteDirective({
-          review: { findings: ['Previous cycle produced only an announcement and no tool calls, so nothing changed.'], next_instruction: '' },
-          todos,
-          proseCycles,
-          lastAnnouncement: proseState.lastAnnouncement || turn.lastContent
-        })
-      });
-      continue;
-    }
-    proseCycles = 0;
 
     emitEvent(run.id, 'review_start', { model: run.reviewer_model, iteration: cycle });
     const review = await reviewPersistentWork(run, signal);
@@ -683,18 +588,13 @@ async function runPersistent(initialRun, signal) {
       return;
     }
 
-    // Supervisor directive is APPENDED as a new tail message only; the
-    // executor's existing prompt prefix is never rewritten, so cached
-    // input keeps hitting on the next cycle.
-    let todos = [];
-    try { todos = JSON.parse(getRun(run.id)?.todo_json || '[]'); } catch { todos = []; }
     appendMessage({
       conversationId: run.conversation_id,
       runId: run.id,
       role: 'user',
-      // concreteDirective guarantees an exact first tool call + file or
-      // command even if the supervisor wrote a vague instruction.
-      content: `Supervisor review after cycle ${cycle}:\n${concreteDirective({ review, todos, proseCycles: 0, lastAnnouncement: proseState.lastAnnouncement })}`
+      content: `Supervisor review after cycle ${cycle}:
+Findings: ${(review.findings || []).join('; ') || 'None'}
+Next instruction: ${review.next_instruction || 'Continue toward the goal and verify progress.'}`
     });
     // No pause between cycles: the run is still active, and stopping
     // the sandbox here is what left the next cycle facing a stopped

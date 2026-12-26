@@ -517,3 +517,14 @@ body{background:var(--wa-bg);color:var(--wa-text)}
  .environment-summary>div{min-width:0;box-sizing:border-box}
  .environment-summary span{overflow-wrap:anywhere}
 }
+
+/* Persistent memory list */
+.memory-search{align-items:center;margin-bottom:12px}
+.memory-list{display:grid;gap:10px}
+.memory-row{background:var(--wa-panel2);border:1px solid var(--wa-border);border-radius:14px;padding:14px;min-width:0}
+.memory-row-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.memory-row-head strong{overflow-wrap:anywhere}
+.memory-kind,.memory-source{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--wa-muted);border:1px solid var(--wa-border);border-radius:999px;padding:2px 8px}
+.memory-row p{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--wa-text);font-size:13px;line-height:1.5}
+.memory-tags{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.memory-tags span{font-size:11px;color:var(--wa-muted);background:var(--wa-panel);border:1px solid var(--wa-border);border-radius:999px;padding:2px 8px}
