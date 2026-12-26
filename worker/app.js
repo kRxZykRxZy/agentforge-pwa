@@ -6,7 +6,7 @@ import {
   listConversations, markConversationRead, listRuns, emitEvent, onRunEvent, onRunMessage,
   getActiveRunForConversation, getActivePersistentRuns
 } from '../server/db.js';
-import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults, freeInferenceQueueStats } from '../server/agent.js';
+import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults, freeInferenceQueueStats, freeInferenceAccountStatus } from '../server/agent.js';
 import { compactionThresholdTokens } from '../server/context.js';
 import { aggregateUsage } from '../server/features.js';
 import {
