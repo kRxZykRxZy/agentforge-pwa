@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { db } from './db.js';
 import { cloudflareOAuthConfigured, refreshCloudflareToken } from './oauth.js';
+import { deployPagesDirect } from './pages-deploy.js';
 
 export const INTEGRATION_SECRETS = [
   ['SUPABASE_ACCESS_TOKEN','Supabase access token'],['SUPABASE_PROJECT_REF','Supabase project ref'],
@@ -58,8 +59,8 @@ export function cleanToken(value){
   return v;
 }
 const need=(name)=>{const v=cleanToken(process.env[name]);if(!v)throw new Error(`${name} is not configured. Add it in Tools > Secrets.`);return v;};
-async function api(url,{method='GET',headers={},body,signal}={}){
-  const res=await fetch(url,{method,headers:{accept:'application/json',...(body!==undefined?{'content-type':'application/json'}:{}),...headers},body:body!==undefined?JSON.stringify(body):undefined,signal:signal||AbortSignal.timeout(30000)});
+async function api(url,{method='GET',headers={},body,form,signal}={}){
+  const res=await fetch(url,{method,headers:{accept:'application/json','user-agent':'AgentForge/1.0',...(body!==undefined?{'content-type':'application/json'}:{}),...headers},body:form||(body!==undefined?JSON.stringify(body):undefined),signal:signal||AbortSignal.timeout(30000)});
   const text=await res.text(); let data; try{data=text?JSON.parse(text):null;}catch{data=text.slice(0,20000);}
   if(!res.ok) throw new Error(`${method} ${new URL(url).pathname} failed (${res.status}): ${typeof data==='string'?data:JSON.stringify(data).slice(0,800)}`);
   return data;
@@ -129,7 +130,19 @@ export async function integrationAction(provider,action,p={},signal){
     else if(action==='list_projects'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects`,{headers:h,signal});}
     else if(action==='get_project'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}`,{headers:h,signal});}
     else if(action==='list_deployments'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}/deployments`,{headers:h,signal});}
-    else if(action==='deploy'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}/deployments`,{method:'POST',headers:h,body:{branch:p.branch||'main'},signal});}
+    else if(action==='deploy'){
+      await resolveAccount();
+      if(Array.isArray(p.files)&&p.files.length){
+        out=await deployPagesDirect({accountId:acct,project:proj,branch:p.branch||'main',token:await cloudflareBearerToken(),signal,
+          files:p.files.map(f=>({path:f.path,bytes:f.content_base64?Buffer.from(f.content_base64,'base64'):Buffer.from(String(f.content??''))}))});
+      } else if(p.manifest&&typeof p.manifest==='object'){
+        const form=new FormData();
+        form.append('manifest',JSON.stringify(p.manifest)); // plain text field; Blob/file part fails 8000096
+        form.append('branch',p.branch||'main'); form.append('commit_dirty','true');
+        for(const name of ['_headers','_redirects','_routes.json']) if(p[name]) form.append(name,new Blob([String(p[name])],{type:'text/plain'}),name);
+        out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}/deployments`,{method:'POST',headers:h,form,signal});
+      } else throw new Error('cloudflare_pages_api deploy needs params.files [{path,content|content_base64}] or params.manifest {"/path":"32hexhash"} with assets already uploaded. Prefer cloudflare_deploy for a built directory.');
+    }
     else if(action==='logs'){ await resolveAccount(); out=await api(`${base}/accounts/${enc(acct)}/pages/projects/${enc(proj)}/deployments/${enc(p.deployment_id)}/history/logs`,{headers:h,signal});}
     else if(action==='set_env'){
       await resolveAccount();
@@ -152,7 +165,7 @@ export async function integrationAction(provider,action,p={},signal){
     else if(action==='delete_env') out=await api(`${base}/services/${enc(svc)}/env-vars/${enc(p.name)}`,{method:'DELETE',headers:h,signal});
     else throw new Error('Unknown Render action: '+action);
   } else if(provider==='github'){
-    const h={authorization:`Bearer ${need('GITHUB_TOKEN')}`,'x-github-api-version':'2022-11-28'}, base='https://api.github.com';
+    const h={authorization:`Bearer ${need('GITHUB_TOKEN')}`,'x-github-api-version':'2022-11-28',accept:'application/vnd.github+json','user-agent':'AgentForge/1.0'}, base='https://api.github.com';
     const repo=p.repo||''; const [owner,name]=repo.split('/');
     if(action==='create_repo'){
       const repoName=String(p.name||name||'').trim();

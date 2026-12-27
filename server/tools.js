@@ -146,6 +146,7 @@ export async function searchWeb(query, maxResults, signal, runner = null, fetchI
   throw lastError || new Error('Search failed.');
 }
 import { integrationAction, cleanToken, cloudflareBearerToken } from './integrations.js';
+import { deployPagesDirect } from './pages-deploy.js';
 import { applyUnifiedDiff } from './edit-file.js';
 import { addMemory, listMemory, readMemory, searchMemory } from './memory.js';
 const obj = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -160,7 +161,9 @@ export function parseRepoSlug(repo) {
 }
 export function buildGithubPushCommand({ owner, name, branch = 'main', commitMessage = 'AgentForge update', force = false }) {
   const cleanUrl = `https://github.com/${owner}/${name}.git`;
-  const pushUrl = `https://x-access-token:$GITHUB_TOKEN@github.com/${owner}/${name}.git`;
+  // Double quotes: $GITHUB_TOKEN must expand in the secret subshell.
+  // shellQuote() single-quotes would send the literal string as password.
+  const pushUrl = `"https://x-access-token:\${GITHUB_TOKEN}@github.com/${owner}/${name}.git"`;
   return [
     'set -e',
     'git init -q -b ' + shellQuote(branch) + ' 2>/dev/null || git init -q',
@@ -168,7 +171,7 @@ export function buildGithubPushCommand({ owner, name, branch = 'main', commitMes
     'git add -A',
     `git diff --cached --quiet || git commit -q -m ${shellQuote(commitMessage)}`,
     `git remote remove origin 2>/dev/null || true; git remote add origin ${shellQuote(cleanUrl)}`,
-    `git push ${force ? '--force ' : ''}${shellQuote(pushUrl)} HEAD:${shellQuote(branch)}`,
+    `GIT_TERMINAL_PROMPT=0 git -c credential.helper= push ${force ? '--force ' : ''}${pushUrl} HEAD:${shellQuote(branch)}`,
     'git rev-parse --short HEAD; git status --short --branch'
   ].join(' && ');
 }
@@ -359,7 +362,7 @@ export const TOOL_DEFINITIONS = [
   {type:'function',function:{name:'render_api',description:'Render API: test/list_services/get_service/list_deploys/deploy/logs/list_env/set_env/delete_env. Params: service_id,name,value.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
   {type:'function',function:{name:'github_api',description:'GitHub API: test/create_repo/list_repos/get_repo/list_prs/create_pr/list_ci/rerun_ci/logs. create_repo params: name,description,private,auto_init. Other params: repo owner/name,title,head,base,body,run_id.',parameters:obj({action:{type:'string'},params:{type:'object'}},['action'])}},
   {type:'function',function:{name:'github_push',description:'Commit the sandbox workspace (or cwd) and push to GitHub using the saved GITHUB_TOKEN server-side. The token is injected only for this command, masked in output, and never stored in the git remote. Creates the repo first if create_repo is true. Use this instead of shell git push (shell has no credentials).',parameters:obj({repo:{type:'string',description:'owner/name'},cwd:{type:'string'},branch:{type:'string'},commit_message:{type:'string'},create_repo:{type:'boolean'},private:{type:'boolean'},force:{type:'boolean'}},['repo'])}},
-  {type:'function',function:{name:'cloudflare_deploy',description:'Deploy a built directory to Cloudflare Pages with wrangler using saved Cloudflare OAuth/API token + account ID server-side (injected only for this command, masked in output). Creates the Pages project if missing. Use instead of shell wrangler (shell has no credentials). Returns the deployment URL from wrangler output.',parameters:obj({project:{type:'string'},directory:{type:'string',description:'Built output dir relative to cwd, default dist'},cwd:{type:'string'},branch:{type:'string'}},['project'])}}
+  {type:'function',function:{name:'cloudflare_deploy',description:'Deploy a built directory to Cloudflare Pages via server-side Direct Upload (no wrangler/sandbox network needed) using saved Cloudflare OAuth/API token. Creates the Pages project if missing. Returns deployment URL.',parameters:obj({project:{type:'string'},directory:{type:'string',description:'Built output dir relative to cwd, default dist'},cwd:{type:'string'},branch:{type:'string'}},['project'])}}
 
 ];
 
@@ -460,11 +463,29 @@ export async function executeTool(name, args, signal, onOutput, environment) {
       if (!accountId) throw new Error('Cloudflare account could not be resolved from the saved token.');
       try { await integrationAction('cloudflare', 'create_project', { project: args.project, branch: args.branch || 'main' }, signal); }
       catch (e) { if (!/already exists|8000002|409/i.test(e.message)) throw e; }
-      const result = await runSandboxCommand(environment,
-        buildCloudflareDeployCommand({ project: args.project, directory: args.directory || 'dist', branch: args.branch || 'main' }),
-        { cwd: args.cwd, timeoutMs: 600000, signal, onOutput, secrets: { CLOUDFLARE_API_TOKEN: token, CLOUDFLARE_ACCOUNT_ID: accountId } });
-      const url = `${result.stdout}\n${result.stderr}`.match(/https:\/\/[a-z0-9.-]+\.pages\.dev\S*/i)?.[0] || `https://${args.project}.pages.dev`;
-      return { project: args.project, url, ...result };
+      // Server-side Direct Upload: pull built files out of the sandbox and
+      // upload from AgentForge, so sandbox->Cloudflare/wrangler/npm
+      // reachability cannot block the deploy.
+      const dirRel = String(args.directory || 'dist').replace(/^\/workspace\/?/, '');
+      if (dirRel.includes('..')) throw new Error('directory must stay inside the workspace.');
+      const cwdRel = String(args.cwd || '').replace(/^\/workspace\/?/, '');
+      const baseDir = '/workspace' + (cwdRel ? '/' + cwdRel.replace(/^\/+|\/+$/g,'') : '') + (dirRel && dirRel!=='.' ? '/' + dirRel.replace(/^\/+|\/+$/g,'') : '');
+      const listing = await runSandboxCommand(environment,
+        `cd ${shellQuote(baseDir)} && find . -type f -printf '%P\t%s\n' | head -2000`,
+        { timeoutMs: 60000, signal, onOutput });
+      if (listing.exit_code !== 0) throw new Error(`Deploy directory not found in sandbox: ${baseDir}. Build first. ${listing.stderr||''}`.slice(0,500));
+      const entries = listing.stdout.split(/\r?\n/).filter(Boolean).map(line=>{const [path,size]=line.split('\t');return{path,size:Number(size)||0};});
+      if (!entries.length) throw new Error(`Deploy directory is empty: ${baseDir}. Build first.`);
+      const total = entries.reduce((a,e)=>a+e.size,0);
+      if (total > 100*1024*1024) throw new Error('Deploy directory exceeds 100 MB direct-upload limit.');
+      const files = [];
+      for (const e of entries) {
+        if (e.size > 25*1024*1024) throw new Error(`File exceeds Cloudflare Pages 25 MB limit: ${e.path}`);
+        const bytes = await environment.sandbox.fs.downloadFile(`${baseDir}/${e.path}`);
+        files.push({ path: e.path, bytes: Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes) });
+      }
+      const deployed = await deployPagesDirect({ accountId, project: args.project, branch: args.branch || 'main', token, files, signal });
+      return { project: args.project, ...deployed, stdout: `Deployed ${deployed.file_count} files (${deployed.uploaded} uploaded) to ${deployed.url}`, stderr: '', exit_code: 0 };
     }
     case 'spawn_subagent':
       throw new Error('Subagents must be started by the parent agent orchestrator.');

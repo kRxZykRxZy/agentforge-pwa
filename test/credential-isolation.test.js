@@ -19,7 +19,7 @@ test('secret command is one subshell, quoted',()=>{
 test('github push command token only via env, clean remote',()=>{
   const cmd=buildGithubPushCommand({owner:'kRxZykRxZy',name:'actr',branch:'main',commitMessage:'ship it'});
   assert.ok(cmd.includes('remote add origin \'https://github.com/kRxZykRxZy/actr.git\''));
-  assert.ok(cmd.includes('x-access-token:$GITHUB_TOKEN@github.com'));
+  assert.ok(cmd.includes('"https://x-access-token:${GITHUB_TOKEN}@github.com')); // double quotes so token expands
   assert.equal(/ghp_|github_pat_/.test(cmd),false);
   assert.deepEqual(parseRepoSlug('kRxZykRxZy/actr.git'),{owner:'kRxZykRxZy',name:'actr'});
   assert.throws(()=>parseRepoSlug('actr'));
