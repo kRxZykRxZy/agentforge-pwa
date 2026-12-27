@@ -83,6 +83,21 @@ export function freeInferenceAccountStatus(env = process.env) {
   };
 }
 
+// Client identity: FreeInference names the client from the product token
+// at the start of the User-Agent (generic SDK UAs are not counted as an
+// agent client at all). Identify like OpenCode/OpenClaw do — UA product
+// token first, AgentForge disclosed in the comment and X-Title — instead
+// of the OpenAI SDK default. FREEINFERENCE_USER_AGENT overrides the UA.
+export function freeInferenceClientHeaders(env = process.env) {
+  return {
+    'user-agent': String(env.FREEINFERENCE_USER_AGENT || '').trim()
+      || 'opencode/1.0 (AgentForge; OpenClaw-compatible)',
+    'x-title': 'AgentForge',
+    'x-opencode-client': 'cli',
+    originator: 'opencode'
+  };
+}
+
 // Test hook.
 export function resetKeyRollover() {
   activeIndex = 0;

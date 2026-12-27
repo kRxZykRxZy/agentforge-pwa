@@ -11,7 +11,8 @@ import { TOOL_DEFINITIONS, executeTool } from './tools.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { getConversationEnvironment, pauseConversationSandbox, terminateConversationCommands } from './daytona.js';
 import { enqueueFreeInference, freeInferenceQueueStats } from './freeinference-queue.js';
-import { freeInferenceKeys, activeKeyIndex, isRolloverError, rolloverKey, freeInferenceAccountStatus } from './freeinference-keys.js';
+import { freeInferenceKeys, activeKeyIndex, isRolloverError, rolloverKey, freeInferenceAccountStatus, freeInferenceClientHeaders } from './freeinference-keys.js';
+import { assertSubrequestBudget, isSegmentYield } from './subrequest-budget.js';
 export { freeInferenceAccountStatus };
 import { parsePlanSteps, normaliseTodos , filterChatModels } from './features.js';
 import { normaliseReasoningLevel, maxTokensForReasoning, downgradeReasoningLevel, isReasoningRejection, cycleBudgets } from './reasoning.js';
@@ -38,7 +39,12 @@ function getClient(keyIndex = activeKeyIndex()) {
   const keys = freeInferenceKeys();
   const apiKey = keys[keyIndex];
   if (!apiKey) throw new Error('FREEINFERENCE_API_KEY is not set in the backend environment.');
-  return new OpenAI({ apiKey, baseURL, timeout: budgets.requestTimeoutMs, maxRetries: 0 });
+  // Identify as an OpenCode/OpenClaw-style agent client (UA product
+  // token first) instead of the generic OpenAI SDK default.
+  return new OpenAI({
+    apiKey, baseURL, timeout: budgets.requestTimeoutMs, maxRetries: 0,
+    defaultHeaders: freeInferenceClientHeaders()
+  });
 }
 
 export async function fetchProviderModels() {
@@ -185,7 +191,7 @@ async function streamCompletionAttempt({ model, messages, tools, responseFormat,
   if (cacheScope) lastRequestByScope.set(cacheScope, serialized);
   const stream = await client.chat.completions.create(params, {
     signal,
-    ...(affinity ? { headers: { 'x-session-affinity': affinity } } : {})
+    ...(affinity ? { headers: { 'x-session-affinity': affinity, 'x-opencode-session': affinity, 'x-opencode-project': 'global' } } : {})
   });
   let content = '';
   let reasoningContent = '';
@@ -327,6 +333,9 @@ async function runSubagent(run, task, model, signal, environment, parentToolCall
 
   try {
     for (let step = 0; step < subagentToolLimit; step += 1) {
+      // Yield the whole segment before this invocation's subrequest
+      // budget runs out mid-tool (see subrequest-budget.js).
+      assertSubrequestBudget();
       if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) throw new Error('Subagent cancelled because the parent run stopped.');
       if (!(await waitWhilePaused(run.id, signal))) throw new Error('Subagent paused or cancelled with its parent run.');
       const result = await streamCompletion({
@@ -395,6 +404,9 @@ async function executeAgentTurn(run, signal, cycle = 1) {
   let subagentCount = subagentCounts.get(run.id) || 0;
   const messages = loadConversationMessages(run.conversation_id, agentSystemPrompt, TOOL_DEFINITIONS);
   for (let step = 0; step < toolLimit; step += 1) {
+    // Step boundary = history persisted, safe to yield this Worker
+    // invocation and resume via alarm with a fresh subrequest budget.
+    assertSubrequestBudget();
     if (signal.aborted || ['cancelled', 'failed'].includes(currentStatus(run.id))) return stats;
     if (!(await waitWhilePaused(run.id, signal))) return stats;
     emitEvent(run.id, 'model_start', { model, cycle, step: step + 1, segment: `${cycle}:${step + 1}` });
@@ -464,7 +476,13 @@ async function executeAgentTurn(run, signal, cycle = 1) {
           output = await executeTool(toolName, args, signal, (chunk) => emitEvent(run.id, 'tool_output', { id: call.id, name: toolName, ...chunk }), environment);
         }
       } catch (error) {
-        output = { error: error instanceof Error ? error.message : 'Tool execution failed.' };
+        if (isSegmentYield(error) && toolName !== 'spawn_subagent') throw error;
+        // A yielded subagent becomes a tool result so history stays
+        // valid; the parent yields at its next step boundary and the
+        // model can respawn the subagent in the fresh segment.
+        output = { error: isSegmentYield(error)
+          ? 'Subagent paused: Worker subrequest segment budget reached. It will be respawned after the run resumes in a fresh invocation; do not retry in this segment.'
+          : error instanceof Error ? error.message : 'Tool execution failed.' };
       }
       const outputText = safeJson(output);
       emitEvent(run.id, 'tool_end', {
@@ -697,6 +715,7 @@ async function performRun(run, signal) {
   const startedAt = run.started_at || new Date().toISOString();
   updateRun(run.id, { status: 'running', started_at: startedAt, updated_at: new Date().toISOString() });
   emitEvent(run.id, 'status', { status: 'running', mode: run.mode });
+  let segmentYielded = false;
   try {
     if (run.plan_mode && !run.plan_approved && run.mode !== 'chat') {
       await generatePlan(run, signal);
@@ -714,6 +733,16 @@ async function performRun(run, signal) {
       emitEvent(run.id, 'notification', { kind: 'persistent_complete', title: 'Persistent run finished', message: run.prompt.slice(0, 140) });
     }
   } catch (error) {
+    if (isSegmentYield(error)) {
+      // Not a failure: stay 'running', keep the sandbox up, and let the
+      // DO alarm resume this run in a fresh invocation (fresh
+      // subrequest budget) within seconds.
+      segmentYielded = true;
+      updateRun(run.id, { status: 'running', updated_at: new Date().toISOString() });
+      emitEvent(run.id, 'segment_yield', { used: error.used, limit: error.limit, message: 'Continuing in a fresh Worker invocation (subrequest budget).' });
+      try { globalThis.__AGENTFORGE_SCHEDULE_ALARM__?.(1000); } catch { /* watchdog alarm still covers it */ }
+      return;
+    }
     if (signal.aborted || currentStatus(run.id) === 'cancelled') return;
     const statusCode = error?.statusCode ?? error?.status ?? error?.response?.status;
     const message = statusCode === 401
@@ -735,7 +764,7 @@ async function performRun(run, signal) {
     emitEvent(run.id, 'error', { message, code: error?.code || null });
     emitEvent(run.id, 'status', { status: 'failed', error: message });
   } finally {
-    if (run.mode !== 'chat') {
+    if (run.mode !== 'chat' && !segmentYielded) {
       if (currentStatus(run.id) === 'cancelled') await terminateConversationCommands(run.conversation_id);
       try {
         const state = await pauseConversationSandbox(run.conversation_id);
@@ -749,14 +778,28 @@ async function performRun(run, signal) {
   }
 }
 
+const activeRunPromises = new Map();
+
 export function startBackgroundRun(runId) {
   if (activeRuns.has(runId)) return false;
   const run = getRun(runId);
   if (!run) return false;
   const controller = new AbortController();
   activeRuns.set(runId, controller);
-  performRun(run, controller.signal).finally(() => activeRuns.delete(runId));
+  const promise = performRun(run, controller.signal)
+    .catch((error) => console.error('Background run failed:', error?.message || error))
+    .finally(() => { activeRuns.delete(runId); activeRunPromises.delete(runId); });
+  activeRunPromises.set(runId, promise);
   return true;
+}
+
+// Promise for the in-flight segment of a run (alarm waitUntil), or null.
+export function activeRunPromise(runId) {
+  return activeRunPromises.get(runId) || null;
+}
+
+export function isRunActive(runId) {
+  return activeRuns.has(runId);
 }
 
 export async function controlRun(runId, action) {

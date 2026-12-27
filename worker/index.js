@@ -11,6 +11,13 @@
 import { DurableObject } from 'cloudflare:workers';
 import { ASSETS } from './assets.generated.js';
 import { fetchJsonSnapshot, uploadJsonSnapshot, SNAPSHOT_TABLES, supabaseStateReady } from '../server/persistence.js';
+import { installSubrequestCounting, withSubrequestBudget } from '../server/subrequest-budget.js';
+
+// Count every outbound fetch against the current invocation's budget
+// context so agent runs can yield before Cloudflare's per-invocation
+// subrequest ceiling ("Too many subrequests by single Worker
+// invocation") and resume via alarm with a fresh budget.
+installSubrequestCounting();
 
 function createSqlAdapter(ctx, onWrite) {
   const sql = ctx.storage.sql;
@@ -54,7 +61,10 @@ export class AgentForge extends DurableObject {
     this.env = env;
     this.snapshotDirty = false;
     this.snapshotTimer = null;
-    this.ready = this.init();
+    // Segment-yield hook: agent loop asks for a near-immediate alarm so
+    // the run resumes in a fresh invocation with a fresh budget.
+    globalThis.__AGENTFORGE_SCHEDULE_ALARM__ = (delayMs) => { void this.scheduleAlarm(delayMs); };
+    this.ready = withSubrequestBudget(() => this.init());
   }
 
   async ensureReady() {
@@ -63,7 +73,7 @@ export class AgentForge extends DurableObject {
     } catch (error) {
       // A failed boot must not poison this instance forever.
       console.error('AgentForge boot failed, retrying:', error?.message || error);
-      this.ready = this.init();
+      this.ready = withSubrequestBudget(() => this.init());
       await this.ready;
     }
   }
@@ -81,6 +91,10 @@ export class AgentForge extends DurableObject {
     this.app = await import('./app.js');
     this.app.ensureSchema();
     await this.restoreFromSupabase();
+    // Sockets accepted via ctx.acceptWebSocket survive eviction, but their
+    // in-memory event listeners do not. Re-attach + replay missed events,
+    // otherwise live updates silently stop ("connection interrupted").
+    try { this.app.restoreLiveSockets(this.ctx.getWebSockets()); } catch { /* no hibernated sockets */ }
     this.app.bootBackground();
     await this.scheduleAlarm();
   }
@@ -144,18 +158,23 @@ export class AgentForge extends DurableObject {
     }
   }
 
-  async scheduleAlarm() {
+  async scheduleAlarm(delayMs = 30000) {
     try {
       const current = await this.ctx.storage.getAlarm();
-      const next = Date.now() + 30000;
+      const next = Date.now() + Math.max(0, delayMs);
       if (!current || current > next) await this.ctx.storage.setAlarm(next);
     } catch { /* alarms unavailable in some local modes */ }
   }
 
   async alarm() {
+    // Fresh invocation = fresh subrequest budget for resumed segments.
+    return withSubrequestBudget(async () => {
     try {
       await this.ensureReady();
-      this.app.watchdog();
+      const segments = this.app.watchdog();
+      // Keep this invocation alive for the resumed segments; their
+      // fetches are charged to this alarm's budget context.
+      if (segments?.length) this.ctx.waitUntil(Promise.allSettled(segments));
       await this.flushSnapshot();
     } catch (error) {
       console.error('AgentForge watchdog failed:', error?.message || error);
@@ -168,11 +187,12 @@ export class AgentForge extends DurableObject {
         "SELECT COUNT(*) AS n FROM runs WHERE status IN ('running','queued','paused')")][0]?.n || 0;
     } catch { /* table may not exist yet */ }
     await this.ctx.storage.setAlarm(Date.now() + (active ? 30000 : 5 * 60 * 1000));
+    });
   }
 
   async fetch(request) {
     try {
-      return await this.handleFetch(request);
+      return await withSubrequestBudget(() => this.handleFetch(request));
     } catch (error) {
       // Never surface an opaque Worker 1101 for an app/DO failure.
       console.error('AgentForge request failed:', error?.stack || error?.message || error);
@@ -203,19 +223,17 @@ export class AgentForge extends DurableObject {
   }
 
   // Hibernation API: sockets accepted via ctx.acceptWebSocket deliver
-  // messages here after eviction; live sockets use app listeners.
+  // messages here after eviction. Handle subscribe/ping in place —
+  // re-attach listeners and replay — instead of closing the socket and
+  // forcing the client through a reconnect banner.
   async webSocketMessage(socket, message) {
-    await this.ensureReady();
-    try {
-      const parsed = JSON.parse(message);
-      if (parsed.type === 'subscribe' && typeof parsed.runId === 'string') {
-        socket.send(JSON.stringify({ type: 'error', error: 'Reconnect to resume live events.' }));
-        socket.close(1012, 'Reconnect');
-      }
-    } catch { /* ignore */ }
+    await withSubrequestBudget(async () => {
+      await this.ensureReady();
+      this.app.handleLiveSocketMessage(socket, message);
+    });
   }
-  async webSocketClose() {}
-  async webSocketError() {}
+  async webSocketClose(socket) { try { this.app?.detachLiveSocket(socket); } catch { /* ignore */ } }
+  async webSocketError(socket) { try { this.app?.detachLiveSocket(socket); } catch { /* ignore */ } }
 }
 
 export default {

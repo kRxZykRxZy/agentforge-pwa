@@ -293,6 +293,12 @@ export function getActivePersistentRuns() {
   return db.prepare("SELECT * FROM runs WHERE mode = 'persistent' AND status IN ('running', 'queued', 'paused')").all();
 }
 
+// Agent + persistent runs the alarm watchdog may resume (segment yield
+// or isolate eviction). Chat is a single model call, never segmented.
+export function getResumableRuns() {
+  return db.prepare("SELECT * FROM runs WHERE mode IN ('agent', 'persistent') AND status IN ('running', 'queued')").all();
+}
+
 export function getActiveRunForConversation(conversationId) {
   return db.prepare("SELECT * FROM runs WHERE conversation_id = ? AND mode = 'persistent' AND status IN ('running', 'paused', 'queued') ORDER BY created_at DESC LIMIT 1")
     .get(conversationId);

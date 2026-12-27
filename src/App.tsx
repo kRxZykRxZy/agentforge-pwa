@@ -472,8 +472,13 @@ function App() {
     let cancelled = false;
     let socket: WebSocket | null = null;
     let reconnectTimer: number | undefined;
+    let heartbeatTimer: number | undefined;
+    let pollTimer: number | undefined;
     let after = 0;
     let terminal = false;
+    let historyLoaded = false;
+    let reconnectAttempt = 0;
+    let lastSeenAt = Date.now();
     const isFreshRun = freshRunRef.current === currentRun.id;
     freshRunRef.current = null;
     const applyEvent = (event: LiveEvent) => {
@@ -505,34 +510,102 @@ function App() {
       }
       if (event.type === 'plan' || event.type === 'todo_update') loadRuns().catch(() => undefined);
     };
+    const clearLiveError = () => setError(old => old.startsWith('Live connection') ? '' : old);
+    // Polling fallback: while the socket is down, pull only newer events
+    // so the run keeps updating instead of freezing behind the banner.
+    const pollOnce = async () => {
+      if (cancelled || terminal) return;
+      try {
+        const history = await jsonFetch<{ events: LiveEvent[]; lastEventId: number }>(
+          '/api/runs/' + currentRun.id + '/events/history?after=' + after);
+        if (cancelled) return;
+        for (const event of history.events) applyEvent(event);
+      } catch { /* next poll / reconnect retries */ }
+    };
+    const startPolling = () => {
+      if (pollTimer) return;
+      void pollOnce();
+      pollTimer = window.setInterval(() => { void pollOnce(); }, 5000);
+    };
+    const stopPolling = () => { if (pollTimer) { window.clearInterval(pollTimer); pollTimer = undefined; } };
+    const scheduleReconnect = () => {
+      if (cancelled || terminal || reconnectTimer) return;
+      startPolling();
+      const delay = Math.min(15000, 1000 * 2 ** reconnectAttempt) + Math.random() * 500;
+      reconnectAttempt += 1;
+      reconnectTimer = window.setTimeout(() => { reconnectTimer = undefined; void connect(); }, delay);
+    };
     const connect = async () => {
-      if (!isFreshRun) {
+      if (cancelled || terminal) return;
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return;
+      if (!isFreshRun && !historyLoaded) {
         try {
           const history = await jsonFetch<{ events: LiveEvent[]; lastEventId: number }>('/api/runs/' + currentRun.id + '/events/history');
-          if (cancelled) return; setEvents(history.events); after = history.lastEventId;
+          if (cancelled) return; setEvents(history.events); after = history.lastEventId; historyLoaded = true;
           streamingStateRef.current = streamingStateFromHistory(history.events);
           setStreamingText(streamingStateRef.current.text);
           const latestStatus = [...history.events].reverse().find(event => event.type === 'status' && event.status)?.status;
           if (latestStatus) setCurrentRun(old => old ? { ...old, status: latestStatus as RunStatus } : old);
-          if (latestStatus && ['completed', 'failed', 'cancelled'].includes(latestStatus)) { loadMessages(currentRun.conversation_id).catch(() => undefined); return; }
-        } catch (err) { if (cancelled) return; setError(err instanceof Error ? err.message : 'Could not load run history.'); }
+          if (latestStatus && ['completed', 'failed', 'cancelled'].includes(latestStatus)) { terminal = true; loadMessages(currentRun.conversation_id).catch(() => undefined); return; }
+        } catch (err) { if (cancelled) return; setError(err instanceof Error ? err.message : 'Could not load run history.'); scheduleReconnect(); return; }
       }
       if (cancelled) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      socket = new WebSocket(protocol + '//' + window.location.host + '/ws'); streamRef.current = socket;
-      socket.onopen = () => socket?.send(JSON.stringify({ type: 'subscribe', runId: currentRun.id, after }));
-      socket.onmessage = message => {
+      const ws = new WebSocket(protocol + '//' + window.location.host + '/ws');
+      socket = ws; streamRef.current = ws;
+      lastSeenAt = Date.now();
+      ws.onopen = () => { lastSeenAt = Date.now(); ws.send(JSON.stringify({ type: 'subscribe', runId: currentRun.id, after })); };
+      ws.onmessage = message => {
+        lastSeenAt = Date.now();
         try { const packet = JSON.parse(String(message.data)) as { type: string; event?: LiveEvent; message?: Message; error?: string };
           if (packet.type === 'event' && packet.event) applyEvent(packet.event);
           if (packet.type === 'message' && packet.message && ['user', 'assistant'].includes(packet.message.role)) loadMessages(currentRun.conversation_id).catch(() => undefined);
-          if (packet.type === 'error') setError(packet.error || 'WebSocket error.');
+          if (packet.type === 'subscribed' || packet.type === 'pong') { reconnectAttempt = 0; stopPolling(); clearLiveError(); }
+          if (packet.type === 'error' && packet.error && !packet.error.startsWith('Reconnect')) setError(packet.error);
         } catch { /* Ignore malformed frames. */ }
       };
-      socket.onerror = () => setError('Live connection interrupted. Reconnecting…');
-      socket.onclose = () => { if (!cancelled && !terminal && !['completed', 'failed', 'cancelled'].includes(currentRun.status)) reconnectTimer = window.setTimeout(() => { void connect(); }, 1500); };
+      // onerror is always followed by onclose; reconnect there so the
+      // banner only shows while actually disconnected and clears on
+      // 'subscribed' instead of sticking forever.
+      ws.onerror = () => { try { ws.close(); } catch { /* already closed */ } };
+      ws.onclose = () => {
+        if (socket === ws) socket = null;
+        if (cancelled || terminal || ['completed', 'failed', 'cancelled'].includes(currentRun.status)) return;
+        setError('Live connection interrupted. Reconnecting…');
+        scheduleReconnect();
+      };
     };
+    // Heartbeat + watchdog: ping every 25s (server pongs and re-attaches
+    // after DO hibernation); if nothing arrives for 70s the socket is
+    // half-dead, so force a reconnect instead of hanging silently.
+    heartbeatTimer = window.setInterval(() => {
+      if (cancelled || terminal) return;
+      if (socket?.readyState === WebSocket.OPEN) {
+        if (Date.now() - lastSeenAt > 70000) { try { socket.close(); } catch { /* ignore */ } return; }
+        try { socket.send(JSON.stringify({ type: 'ping', runId: currentRun.id, after })); } catch { try { socket.close(); } catch { /* ignore */ } }
+      }
+    }, 25000);
+    const wake = () => {
+      if (cancelled || terminal || document.visibilityState === 'hidden') return;
+      if (!socket || socket.readyState === WebSocket.CLOSED) {
+        if (reconnectTimer) { window.clearTimeout(reconnectTimer); reconnectTimer = undefined; }
+        void connect();
+      } else if (socket.readyState === WebSocket.OPEN && Date.now() - lastSeenAt > 70000) {
+        try { socket.close(); } catch { /* ignore */ }
+      }
+    };
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('online', wake);
     void connect();
-    return () => { cancelled = true; if (reconnectTimer) window.clearTimeout(reconnectTimer); socket?.close(); };
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (heartbeatTimer) window.clearInterval(heartbeatTimer);
+      stopPolling();
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('online', wake);
+      socket?.close();
+    };
   }, [currentRun?.id, authenticated, loadMessages, loadRuns, loadConversations, loadTree]);
   useEffect(() => {
     if (!authenticated || !currentRun || !['queued', 'running', 'paused', 'awaiting_approval'].includes(currentRun.status)) return;

@@ -36,11 +36,34 @@ test('edit_file relocates a unique hunk with stale line numbers', () => {
   assert.equal(result.content, 'a\nb\nc\nD\n');
 });
 
-test('edit_file refuses missing or ambiguous context and bad counts', () => {
+test('edit_file refuses missing or ambiguous context', () => {
   assert.throws(() => applyUnifiedDiff('a\nb\n', '@@ -1,1 +1,1 @@\n-missing\n+new'), /does not apply/);
   assert.throws(() => applyUnifiedDiff('x\nx\n', '@@ -9,1 +9,1 @@\n-x\n+y'), /ambiguous/);
-  assert.throws(() => parseUnifiedDiff('@@ -1,5 +1,1 @@\n-a\n+b'), /counts do not match/);
   assert.throws(() => parseUnifiedDiff('not a diff'), /Invalid diff/);
+});
+
+test('edit_file ignores wrong hunk header counts and infers them', () => {
+  // Regression: "@@ -349,6 +349,16 @@: header counts do not match the
+  // 8 old / 17 new lines in the hunk" kept failing real edits.
+  const original = Array.from({ length: 10 }, (_, i) => `line${i + 1}`).join('\n') + '\n';
+  const diff = [
+    '@@ -3,6 +3,16 @@',
+    ' line3', ' line4', '-line5', '+LINE5', '+extra1', '+extra2',
+    ' line6', ' line7', ' line8', ' line9', ' line10'
+  ].join('\n');
+  const [hunk] = parseUnifiedDiff(diff);
+  assert.deepEqual([hunk.oldCount, hunk.newCount], [8, 10]);
+  assert.equal(applyUnifiedDiff(original, diff).content,
+    'line1\nline2\nline3\nline4\nLINE5\nextra1\nextra2\nline6\nline7\nline8\nline9\nline10\n');
+  // Counts omitted / closing @@ omitted / stale starts all fine.
+  assert.equal(applyUnifiedDiff('a\nb\nc\n', '@@ -99 +99\n b\n-c\n+C').content, 'a\nb\nC\n');
+  assert.equal(applyUnifiedDiff('a\nb\nc\n', '@@ -2,1 +2,1 @@ func()\n-b\n+B').content, 'a\nB\nc\n');
+});
+
+test('edit_file accepts dropped context spaces, headerless diffs, trailing newline', () => {
+  assert.equal(applyUnifiedDiff('a\nb\nc\n', '@@ -1,3 +1,3 @@\na\n-b\n+B\nc\n').content, 'a\nB\nc\n');
+  assert.equal(applyUnifiedDiff('a\nb\nc\n', '-b\n+B').content, 'a\nB\nc\n');
+  assert.equal(applyUnifiedDiff('a\n\nc\n', '@@ -1,3 +1,3 @@\n a\n\n-c\n+C\n').content, 'a\n\nC\n');
 });
 
 test('edit_file preserves CRLF and no-final-newline', () => {

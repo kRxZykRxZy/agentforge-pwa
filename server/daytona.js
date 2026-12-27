@@ -277,6 +277,14 @@ async function getConversationEnvironmentNow(conversationId) {
     if (row.mode === 'chat') throw new Error('Chat mode does not have a Daytona workspace.');
 
     const cached = contexts.get(conversationId);
+    // Fast path: an environment verified moments ago (segment resume,
+    // next cycle) needs no refreshData + getSession round-trips — each
+    // is a Worker subrequest. Stale-session/container-IP recovery in
+    // the command path still handles a sandbox that died meanwhile.
+    if (cached?.prepared && cached.sandbox?.state === 'started'
+      && Date.now() - (cached.readyAt || 0) < 45000) {
+      return cached;
+    }
     stage = 'initialize_client';
     const daytona = getClient();
     let sandbox = cached?.sandbox || null;
@@ -421,7 +429,7 @@ async function getConversationEnvironmentNow(conversationId) {
 
     stage = 'save_sandbox_reference';
     setConversationSandbox(conversationId, sandbox.id, session.id);
-    const environment = { sandbox, session, conversationId, prepared: true };
+    const environment = { sandbox, session, conversationId, prepared: true, readyAt: Date.now() };
     contexts.set(conversationId, environment);
     return environment;
   }); } catch (error) {
@@ -547,12 +555,21 @@ async function readWorkspaceFileNow(environment, inputPath) {
   const absolute = safeWorkspacePath(inputPath);
   const base = path.basename(absolute);
   if (base.startsWith('.env') && base !== '.env.example') throw new Error('Environment files are hidden.');
-  const stat = await runSandboxCommand(environment, `test -f ${shellQuote(absolute)} && wc -c < ${shellQuote(absolute)}`, { timeoutMs: 30000 });
-  if (stat.exit_code !== 0) throw new Error('File not found.');
-  const size = Number(stat.stdout.trim());
+  // One subrequest: download directly instead of shell-stat + download.
+  // Every extra fetch counts against the Worker invocation's subrequest
+  // budget (50 free plan), which long agent runs exhaust.
+  let buffer;
+  try {
+    buffer = await environment.sandbox.fs.downloadFile(absolute);
+  } catch (error) {
+    if (daytonaErrorStatus(error) === 404 || /not found|no such file/i.test(String(error?.message || ''))) {
+      throw new Error('File not found.');
+    }
+    throw error;
+  }
+  const size = buffer.length;
   if (size > 1024 * 1024) throw new Error('File is larger than 1 MB. Use shell commands to inspect it.');
-  const content = (await environment.sandbox.fs.downloadFile(absolute)).toString('utf8');
-  return { path: path.relative(WORKSPACE, absolute).split(path.sep).join('/'), content, size };
+  return { path: path.relative(WORKSPACE, absolute).split(path.sep).join('/'), content: buffer.toString('utf8'), size };
 }
 
 export async function writeWorkspaceFile(environment, inputPath, content) {
@@ -564,8 +581,14 @@ async function writeWorkspaceFileNow(environment, inputPath, content) {
   if (typeof content !== 'string') throw new Error('File content must be text.');
   const bytes = Buffer.byteLength(content, 'utf8');
   if (bytes > 1024 * 1024) throw new Error('File content exceeds 1 MB.');
-  await runSandboxCommand(environment, `mkdir -p ${shellQuote(path.dirname(absolute))}`, { timeoutMs: 30000 });
-  await environment.sandbox.fs.uploadFile(Buffer.from(content, 'utf8'), absolute);
+  // One subrequest on the normal path (parent dir already exists — true
+  // for edit_file and most writes); only mkdir+retry when upload fails.
+  try {
+    await environment.sandbox.fs.uploadFile(Buffer.from(content, 'utf8'), absolute);
+  } catch {
+    await runSandboxCommand(environment, `mkdir -p ${shellQuote(path.dirname(absolute))}`, { timeoutMs: 30000 });
+    await environment.sandbox.fs.uploadFile(Buffer.from(content, 'utf8'), absolute);
+  }
   return { ok: true, path: path.relative(WORKSPACE, absolute).split(path.sep).join('/'), bytes };
 }
 

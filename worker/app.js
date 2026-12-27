@@ -4,9 +4,9 @@
 import {
   db, ensureSchema, createConversation, appendMessage, getMessages, createRun, getRun,
   listConversations, markConversationRead, listRuns, emitEvent, onRunEvent, onRunMessage,
-  getActiveRunForConversation, getActivePersistentRuns
+  getActiveRunForConversation, getActivePersistentRuns, getResumableRuns
 } from '../server/db.js';
-import { startBackgroundRun, controlRun, restartPersistentRuns, fetchProviderModels, defaults, freeInferenceQueueStats, freeInferenceAccountStatus } from '../server/agent.js';
+import { startBackgroundRun, activeRunPromise, controlRun, restartPersistentRuns, fetchProviderModels, defaults, freeInferenceQueueStats, freeInferenceAccountStatus } from '../server/agent.js';
 import { compactionThresholdTokens } from '../server/context.js';
 import { aggregateUsage } from '../server/features.js';
 import {
@@ -156,14 +156,20 @@ export function bootBackground() {
   startIdleAutoPause();
 }
 
-// Watchdog invoked from the DO alarm: resume persistent runs whose
-// background task was evicted with the isolate, expire past-deadline runs.
+// Watchdog invoked from the DO alarm: resume agent/persistent runs
+// whose segment yielded (subrequest budget) or whose background task
+// was evicted with the isolate. Returns in-flight segment promises so
+// the alarm invocation can waitUntil them — that invocation's fresh
+// subrequest budget is what the resumed segment spends.
 export function watchdog() {
-  const active = getActivePersistentRuns();
-  for (const run of active) {
-    if (run.status === 'running' || run.status === 'queued') startBackgroundRun(run.id);
+  const promises = [];
+  for (const run of getResumableRuns()) {
+    if (run.mode === 'persistent' && run.expires_at && new Date(run.expires_at).getTime() <= Date.now()) continue;
+    startBackgroundRun(run.id);
+    const promise = activeRunPromise(run.id);
+    if (promise) promises.push(promise);
   }
-  return active.length;
+  return promises;
 }
 
 export async function handleRequest(request, ctx = {}) {
@@ -446,9 +452,15 @@ export async function handleRequest(request, ctx = {}) {
       if (sub === 'events' && seg[4] === 'history' && method === 'GET') {
         const run = getRun(runId);
         if (!run) return err('Run not found.', 404);
-        const rows = db.prepare('SELECT * FROM events WHERE run_id = ? ORDER BY id DESC LIMIT 400').all(run.id).reverse();
+        // ?after=<id> is the polling fallback while the WebSocket is down:
+        // only events newer than the client's last seen id.
+        const afterParam = url.searchParams.get('after');
+        const rows = afterParam !== null
+          ? db.prepare('SELECT * FROM events WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT 400')
+            .all(run.id, Math.max(0, Number(afterParam) || 0))
+          : db.prepare('SELECT * FROM events WHERE run_id = ? ORDER BY id DESC LIMIT 400').all(run.id).reverse();
         const events = rows.map(({ id, type, data_json, created_at }) => ({ event_id: id, type, ...JSON.parse(data_json), created_at }));
-        return json({ events, lastEventId: rows.length ? rows[rows.length - 1].id : 0 });
+        return json({ events, lastEventId: rows.length ? rows[rows.length - 1].id : Math.max(0, Number(afterParam) || 0) });
       }
       if (sub === 'events' && method === 'GET') {
         const run = getRun(runId);
@@ -606,37 +618,111 @@ export async function handleRequest(request, ctx = {}) {
 }
 
 // WebSocket live events (same protocol as the Node host): client sends
-// {type:'subscribe', runId, after}; server streams {type:'event'|'message'}.
+// {type:'subscribe', runId, after} and {type:'ping', after}; server streams
+// {type:'event'|'message'|'subscribed'|'pong'}.
+//
+// Hibernation: sockets are accepted with ctx.acceptWebSocket(), so they
+// survive Durable Object eviction — but the in-memory listeners below do
+// not. That was the "live connection interrupted" bug: after eviction the
+// socket stayed open with nobody forwarding events, and the client never
+// resent subscribe. Fix: persist the subscription in the socket attachment
+// (serializeAttachment survives hibernation) and re-attach every hibernated
+// socket on DO boot (restoreLiveSockets) and on any client message
+// (handleLiveSocketMessage, incl. the 25s heartbeat ping).
+const liveSockets = new Map(); // socket -> { subscriptions:Set, cleanup }
+
+function liveSend(socket, payload) {
+  try { socket.send(JSON.stringify(payload)); return true; } catch { return false; }
+}
+
+export function attachLiveSocket(socket) {
+  let state = liveSockets.get(socket);
+  if (state) return state;
+  const subscriptions = new Set();
+  const unsubscribeEvent = onRunEvent((event) => {
+    if (subscriptions.has(event.run_id) && !liveSend(socket, { type: 'event', event })) detachLiveSocket(socket);
+  });
+  const unsubscribeMessage = onRunMessage((message) => {
+    if (subscriptions.has(message.run_id) && !liveSend(socket, { type: 'message', message })) detachLiveSocket(socket);
+  });
+  state = { subscriptions, cleanup: () => { unsubscribeEvent(); unsubscribeMessage(); } };
+  liveSockets.set(socket, state);
+  return state;
+}
+
+export function detachLiveSocket(socket) {
+  const state = liveSockets.get(socket);
+  if (!state) return;
+  liveSockets.delete(socket);
+  state.cleanup();
+}
+
+export function subscribeLiveSocket(socket, runId, after = 0) {
+  const run = getRun(runId);
+  if (!run) { liveSend(socket, { type: 'error', error: 'Run not found.' }); return false; }
+  const state = attachLiveSocket(socket);
+  state.subscriptions.add(run.id);
+  const from = Math.max(0, Number(after) || 0);
+  const rows = db.prepare('SELECT * FROM events WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT 1000').all(run.id, from);
+  for (const row of rows) {
+    liveSend(socket, { type: 'event', event: { event_id: row.id, run_id: run.id, type: row.type, ...JSON.parse(row.data_json), created_at: row.created_at } });
+  }
+  const lastEventId = rows.at(-1)?.id || from;
+  // Attachment survives hibernation; the next DO instance restores from it.
+  try { socket.serializeAttachment?.({ runId: run.id, after: lastEventId }); } catch { /* non-DO socket */ }
+  liveSend(socket, { type: 'subscribed', runId: run.id, lastEventId });
+  return true;
+}
+
+// Called for every message on a hibernated socket (DO webSocketMessage)
+// and for live sockets. Never closes the socket to force a reconnect.
+export function handleLiveSocketMessage(socket, data) {
+  let message;
+  try { message = JSON.parse(typeof data === 'string' ? data : new TextDecoder().decode(data)); }
+  catch { liveSend(socket, { type: 'error', error: 'Invalid WebSocket message.' }); return; }
+  if (message.type === 'ping') {
+    // Heartbeat: re-attach if this instance lost the listeners, refresh
+    // the attachment cursor, and answer so the client watchdog stays quiet.
+    let attachment = null;
+    try { attachment = socket.deserializeAttachment?.(); } catch { /* ignore */ }
+    const runId = typeof message.runId === 'string' ? message.runId : attachment?.runId;
+    const after = Math.max(0, Number(message.after) || 0);
+    if (runId && !liveSockets.get(socket)?.subscriptions.has(runId)) {
+      subscribeLiveSocket(socket, runId, after);
+    } else if (runId) {
+      try { socket.serializeAttachment?.({ runId, after }); } catch { /* ignore */ }
+    }
+    liveSend(socket, { type: 'pong', after });
+    return;
+  }
+  if (message.type === 'subscribe' && typeof message.runId === 'string') {
+    subscribeLiveSocket(socket, message.runId, message.after);
+  }
+}
+
+// Re-register listeners for sockets that survived DO eviction, replaying
+// anything missed since their attachment cursor (client dedupes by id).
+export function restoreLiveSockets(sockets) {
+  let restored = 0;
+  for (const socket of sockets || []) {
+    try {
+      const attachment = socket.deserializeAttachment?.();
+      attachLiveSocket(socket);
+      if (attachment?.runId) {
+        if (subscribeLiveSocket(socket, attachment.runId, attachment.after)) restored += 1;
+      }
+    } catch { /* socket already gone */ }
+  }
+  return restored;
+}
+
 export async function handleWebSocket(socket, request) {
   if (!(await isAuthenticated(request))) {
     socket.close(4401, 'Authentication required.');
     return;
   }
-  const subscriptions = new Set();
-  const send = (payload) => {
-    try { socket.send(JSON.stringify(payload)); } catch { /* closed */ }
-  };
-  const unsubscribeEvent = onRunEvent((event) => {
-    if (subscriptions.has(event.run_id)) send({ type: 'event', event });
-  });
-  const unsubscribeMessage = onRunMessage((message) => {
-    if (subscriptions.has(message.run_id)) send({ type: 'message', message });
-  });
-  socket.addEventListener('message', (event) => {
-    let message;
-    try { message = JSON.parse(event.data); } catch { send({ type: 'error', error: 'Invalid WebSocket message.' }); return; }
-    if (message.type !== 'subscribe' || typeof message.runId !== 'string') return;
-    const run = getRun(message.runId);
-    if (!run) { send({ type: 'error', error: 'Run not found.' }); return; }
-    subscriptions.add(run.id);
-    const after = Math.max(0, Number(message.after) || 0);
-    const rows = db.prepare('SELECT * FROM events WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT 1000').all(run.id, after);
-    for (const row of rows) {
-      send({ type: 'event', event: { event_id: row.id, run_id: run.id, type: row.type, ...JSON.parse(row.data_json), created_at: row.created_at } });
-    }
-    send({ type: 'subscribed', runId: run.id, lastEventId: rows.at(-1)?.id || after });
-  });
-  const cleanup = () => { unsubscribeEvent(); unsubscribeMessage(); };
-  socket.addEventListener('close', cleanup);
-  socket.addEventListener('error', cleanup);
+  attachLiveSocket(socket);
+  socket.addEventListener('message', (event) => handleLiveSocketMessage(socket, event.data));
+  socket.addEventListener('close', () => detachLiveSocket(socket));
+  socket.addEventListener('error', () => detachLiveSocket(socket));
 }

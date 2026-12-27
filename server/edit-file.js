@@ -4,6 +4,12 @@
 // small, reviewable and cheap in tokens. Context and removed lines are
 // verified exactly before anything is written: a stale diff fails loudly
 // instead of silently corrupting the file.
+//
+// Syntax is deliberately loose — models routinely get hunk header counts
+// wrong (@@ -349,6 +349,16 @@ over 8 old / 17 new lines), drop the
+// closing @@, omit counts, or drop the leading space on context lines.
+// Header counts are ignored and inferred from the hunk body; the exact
+// context match is what keeps the edit safe.
 
 function stripFences(diff) {
   const text = String(diff ?? '').replace(/\r\n/g, '\n');
@@ -19,13 +25,16 @@ export function parseUnifiedDiff(diff) {
   const hunks = [];
   let current = null;
   for (const line of lines) {
-    const header = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    // Loose header: counts optional, closing @@ optional, extra spaces and
+    // a trailing function-context label allowed. Counts are never trusted.
+    const header = line.match(/^\s*@@+\s*-(\d+)(?:\s*,\s*\d+)?\s+\+(\d+)(?:\s*,\s*\d+)?\s*(?:@@+)?(?:\s.*)?$/)
+      || line.match(/^\s*-(\d+)(?:\s*,\s*\d+)?\s+\+(\d+)(?:\s*,\s*\d+)?\s*$/);
     if (header) {
       current = {
         oldStart: Number(header[1]),
-        oldCount: header[2] === undefined ? 1 : Number(header[2]),
-        newStart: Number(header[3]),
-        newCount: header[4] === undefined ? 1 : Number(header[4]),
+        oldCount: 0, // inferred below
+        newStart: Number(header[2]),
+        newCount: 0, // inferred below
         entries: []
       };
       hunks.push(current);
@@ -35,11 +44,22 @@ export function parseUnifiedDiff(diff) {
       // File headers (diff --git, index, --- a/path, +++ b/path) are ignored;
       // the tool's `path` argument is authoritative.
       if (/^(diff --git |index |--- |\+\+\+ |new file|deleted file|similarity|rename )/.test(line) || line === '') continue;
-      throw new Error(`Invalid diff: expected a hunk header (@@ -a,b +c,d @@), got "${line.slice(0, 80)}".`);
+      if (/^[ +-]/.test(line)) {
+        // Headerless diff: implicit hunk, relocated by unique context match.
+        current = { oldStart: 1, oldCount: 0, newStart: 1, newCount: 0, entries: [] };
+        hunks.push(current);
+      } else {
+        throw new Error(`Invalid diff: expected a hunk header (@@ -a,b +c,d @@), got "${line.slice(0, 80)}".`);
+      }
     }
     if (line.startsWith('\\')) {
       const last = current.entries.at(-1);
       if (last) last.noNewline = true;
+      continue;
+    }
+    if (/^(diff --git |--- (a\/|\/)|\+\+\+ (b\/|\/))/.test(line)) {
+      // Next file's header; this tool edits one path, later hunks still apply.
+      current = null;
       continue;
     }
     const marker = line[0];
@@ -47,22 +67,22 @@ export function parseUnifiedDiff(diff) {
       current.entries.push({ type: marker, text: line.slice(1) });
     } else if (line === '') {
       // A bare empty line inside a hunk is a context line with empty text
-      // (some generators drop the leading space).
-      current.entries.push({ type: ' ', text: '' });
-    } else if (/^(diff --git |--- |\+\+\+ )/.test(line)) {
-      current = null;
+      // (some generators drop the leading space). Trailing ones are pruned
+      // below: they are usually just the diff's final newline / separator.
+      current.entries.push({ type: ' ', text: '', bareEmpty: true });
     } else {
-      throw new Error(`Invalid diff line: "${line.slice(0, 80)}". Lines must start with space, - or +.`);
+      // Unmarked line: generators often drop the leading space on context.
+      // Treat the whole line as context; exact-match verification below
+      // still refuses it if it is not really in the file.
+      current.entries.push({ type: ' ', text: line });
     }
   }
   if (!hunks.length) throw new Error('Invalid diff: no hunks found. Use unified diff format with @@ -a,b +c,d @@ headers.');
   for (const hunk of hunks) {
-    const oldSeen = hunk.entries.filter(entry => entry.type !== '+').length;
-    const newSeen = hunk.entries.filter(entry => entry.type !== '-').length;
-    if (oldSeen !== hunk.oldCount || newSeen !== hunk.newCount) {
-      throw new Error(`Invalid diff hunk @@ -${hunk.oldStart},${hunk.oldCount} +${hunk.newStart},${hunk.newCount} @@: ` +
-        `header counts do not match the ${oldSeen} old / ${newSeen} new lines in the hunk.`);
-    }
+    while (hunk.entries.at(-1)?.bareEmpty) hunk.entries.pop();
+    // Infer counts from the body — header counts are ignored entirely.
+    hunk.oldCount = hunk.entries.filter(entry => entry.type !== '+').length;
+    hunk.newCount = hunk.entries.filter(entry => entry.type !== '-').length;
     if (!hunk.entries.some(entry => entry.type !== ' ')) {
       throw new Error('Invalid diff: a hunk contains no added or removed lines.');
     }

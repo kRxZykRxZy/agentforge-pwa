@@ -223,7 +223,7 @@ export const TOOL_DEFINITIONS = [
       description: 'Edit an existing UTF-8 text file in the shared Daytona /workspace by applying a unified diff. Prefer this over write_file for changes to existing files: send only the diff, not the whole file. Context and removed lines are verified exactly; if the diff does not apply, re-read the file and regenerate it. Example diff: "@@ -3,3 +3,3 @@\\n const a = 1;\\n-const b = 2;\\n+const b = 3;\\n const c = 4;".',
       parameters: obj({
         path: { type: 'string', description: 'Workspace-relative path of the existing file.' },
-        diff: { type: 'string', description: 'Unified diff with @@ -oldStart,oldCount +newStart,newCount @@ hunks. Lines start with space (context), - (remove) or + (add). ---/+++ file headers are optional.' }
+        diff: { type: 'string', description: 'Unified diff with @@ -oldStart,oldCount +newStart,newCount @@ hunks. Hunk header counts are ignored/inferred, so approximate headers are fine. Lines start with space (context), - (remove) or + (add). ---/+++ file headers are optional.' }
       }, ['path', 'diff'])
     }
   },

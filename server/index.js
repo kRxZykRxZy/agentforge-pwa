@@ -515,9 +515,15 @@ wss.on('connection', (ws) => {
     if (subscriptions.has(message.run_id) && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'message', message }));
   });
   const unsubscribe = () => { unsubscribeEvent(); unsubscribeMessage(); };
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
   ws.on('message', async (raw) => {
     let message;
     try { message = JSON.parse(raw.toString()); } catch { ws.send(JSON.stringify({ type: 'error', error: 'Invalid WebSocket message.' })); return; }
+    if (message.type === 'ping') {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'pong', after: Math.max(0, Number(message.after) || 0) }));
+      return;
+    }
     if (message.type !== 'subscribe' || typeof message.runId !== 'string') return;
     const run = getRun(message.runId);
     if (!run) { ws.send(JSON.stringify({ type: 'error', error: 'Run not found.' })); return; }
@@ -534,6 +540,15 @@ wss.on('connection', (ws) => {
   ws.on('close', unsubscribe);
   ws.on('error', unsubscribe);
 });
+// Drop half-dead sockets so clients reconnect instead of hanging.
+const wsHeartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch { ws.terminate(); }
+  }
+}, 30000);
+wsHeartbeat.unref?.();
 server.listen(port, '0.0.0.0', () => {
   console.log(`AgentForge listening on ${port} (HTTP + WebSocket)`);
   if (!authRequired()) console.warn('GitHub OAuth is not configured: authentication is disabled. Set GITHUB_OAUTH_CLIENT_ID/SECRET before exposing this service publicly.');
