@@ -528,3 +528,12 @@ body{background:var(--wa-bg);color:var(--wa-text)}
 .memory-row p{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--wa-text);font-size:13px;line-height:1.5}
 .memory-tags{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
 .memory-tags span{font-size:11px;color:var(--wa-muted);background:var(--wa-panel);border:1px solid var(--wa-border);border-radius:999px;padding:2px 8px}
+
+/* Collapsible model thinking (collapsed by default, tap to open) */
+.thinking-details{margin:2px 0 6px;border:1px solid rgba(255,255,255,.09);border-radius:8px;background:rgba(0,0,0,.22);max-width:100%}
+.thinking-details summary{display:flex;align-items:center;gap:6px;padding:6px 9px;cursor:pointer;list-style:none;color:var(--wa-muted,#8696a0);font-size:12px;font-weight:600;user-select:none}
+.thinking-details summary::-webkit-details-marker{display:none}
+.thinking-details summary span{flex:1}
+.thinking-details .thinking-chevron{transition:transform .15s ease}
+.thinking-details[open ] .thinking-chevron{transform:rotate(180deg)}
+.thinking-body{padding:2px 10px 9px;color:var(--wa-muted,#aebac1);font-size:12.5px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow-y:auto}

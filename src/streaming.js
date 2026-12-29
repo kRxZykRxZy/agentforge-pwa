@@ -10,11 +10,11 @@
 
 const SEGMENT_BOUNDARY_EVENTS = new Set([
   'model_start', 'tool_start', 'assistant_message', 'complete',
-  'review_start', 'round', 'error'
+  'review_start', 'review', 'round', 'error', 'plan'
 ]);
 
 export function createStreamingState() {
-  return { text: '', segment: null, seenEventIds: new Set() };
+  return { text: '', thinking: '', segment: null, seenEventIds: new Set() };
 }
 
 export function eventIdOf(event) {
@@ -32,22 +32,27 @@ export function applyStreamingEvent(state, event) {
     if (state.seenEventIds.has(eventId)) return false;
     state.seenEventIds.add(eventId);
   }
-  if (event?.type === 'token' && typeof event.token === 'string') {
+  if ((event?.type === 'token' || event?.type === 'reasoning_token') && typeof event.token === 'string') {
     const segment = event.segment ?? null;
     if (segment !== null && state.segment !== null && segment !== state.segment) {
       // A new model segment started without an explicit boundary event
       // reaching us first: never concatenate it onto the prior segment.
       state.text = '';
+      state.thinking = '';
     }
     if (segment !== null) state.segment = segment;
-    state.text += event.token;
+    if (event.type === 'reasoning_token') state.thinking += event.token;
+    else state.text += event.token;
   } else if (SEGMENT_BOUNDARY_EVENTS.has(event?.type)) {
-    // Segment finished (saved as a message) or a new one is starting:
-    // the generating bubble starts empty for the next segment.
+    // Segment finished (saved as a message, thinking included in its
+    // metadata) or a new one is starting: the generating bubble and
+    // its live thinking section start empty for the next segment.
     state.text = '';
+    state.thinking = '';
     state.segment = event?.type === 'model_start' ? (event.segment ?? null) : null;
   } else if (event?.type === 'status' && ['completed', 'failed', 'cancelled'].includes(event.status)) {
     state.text = '';
+    state.thinking = '';
     state.segment = null;
   }
   return true;

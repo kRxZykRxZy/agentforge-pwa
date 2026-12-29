@@ -1,5 +1,6 @@
 export type StreamingState = {
   text: string;
+  thinking: string;
   segment: string | number | null;
   seenEventIds: Set<number>;
 };

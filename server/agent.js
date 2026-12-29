@@ -131,6 +131,7 @@ async function streamCompletionQueued(options) {
       return await streamCompletionAttempt({
         ...options, keyIndex,
         onToken: (token) => { emitted = true; options.onToken?.(token); },
+        onReasoning: (token) => { emitted = true; options.onReasoning?.(token); },
         onEmit: () => { emitted = true; }
       });
     } catch (error) {
@@ -159,7 +160,7 @@ async function streamCompletionQueued(options) {
   throw lastError;
 }
 
-async function streamCompletionAttempt({ model, messages, tools, responseFormat, signal, onToken, onEmit, reasoningLevel, cacheScope, keyIndex }) {
+async function streamCompletionAttempt({ model, messages, tools, responseFormat, signal, onToken, onReasoning, onEmit, reasoningLevel, cacheScope, keyIndex }) {
   const client = getClient(keyIndex);
   // Fixed parameter/key order and canonical messages/tools every request:
   // the prompt prefix (system + tools + history) must be byte-identical
@@ -204,8 +205,15 @@ async function streamCompletionAttempt({ model, messages, tools, responseFormat,
     if (!choice) continue;
     if (choice.finish_reason) finishReason = choice.finish_reason;
     const delta = choice.delta || {};
-    if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
-      reasoningContent += delta.reasoning_content; onEmit?.();
+    // Providers name this differently: reasoning_content (DeepSeek/GLM
+    // via FreeInference), reasoning or thinking elsewhere. Take the
+    // first present so a delta carrying two aliases is not doubled.
+    const reasoningDelta = [delta.reasoning_content, delta.reasoning, delta.thinking]
+      .find((value) => typeof value === 'string' && value);
+    if (reasoningDelta) {
+      reasoningContent += reasoningDelta;
+      onReasoning?.(reasoningDelta);
+      onEmit?.();
     }
     if (typeof delta.content === 'string' && delta.content) {
       content += delta.content;
@@ -345,7 +353,8 @@ async function runSubagent(run, task, model, signal, environment, parentToolCall
         tools: subagentTools,
         cacheScope: `subagent:${subagentId}`,
         signal,
-        onToken: (token) => emitEvent(run.id, 'subagent_token', { subagent_id: subagentId, token, model })
+        onToken: (token) => emitEvent(run.id, 'subagent_token', { subagent_id: subagentId, token, model }),
+        onReasoning: (token) => emitEvent(run.id, 'subagent_reasoning_token', { subagent_id: subagentId, token, model })
       });
       messages.push(canonicalMessage({ role: 'assistant', content: result.content || '', reasoning_content: result.reasoningContent || '', ...(result.toolCalls.length ? { tool_calls: result.toolCalls } : {}) }));
       if (!result.toolCalls.length) {
@@ -417,7 +426,8 @@ async function executeAgentTurn(run, signal, cycle = 1) {
       tools: TOOL_DEFINITIONS,
       cacheScope: `executor:${run.conversation_id}:${model}`,
       signal,
-      onToken: (token) => emitEvent(run.id, 'token', { token, model, cycle, segment: `${cycle}:${step + 1}` })
+      onToken: (token) => emitEvent(run.id, 'token', { token, model, cycle, segment: `${cycle}:${step + 1}` }),
+      onReasoning: (token) => emitEvent(run.id, 'reasoning_token', { token, model, cycle, segment: `${cycle}:${step + 1}` })
     });
     if (result.usage) emitEvent(run.id, 'model_usage', { model, cycle, step: step + 1, ...result.usage });
     appendMessage({
@@ -535,10 +545,14 @@ async function runChat(run, signal) {
     reasoningLevel: run.reasoning_level,
     cacheScope: `chat:${run.conversation_id}:${run.executor_model}`,
     signal,
-    onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model, segment: 'chat' })
+    onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model, segment: 'chat' }),
+    onReasoning: (token) => emitEvent(run.id, 'reasoning_token', { token, model: run.executor_model, segment: 'chat' })
   });
   if (result.usage) emitEvent(run.id, 'model_usage', { model: run.executor_model, ...result.usage });
-  appendMessage({ conversationId: run.conversation_id, runId: run.id, role: 'assistant', content: result.content });
+  appendMessage({
+    conversationId: run.conversation_id, runId: run.id, role: 'assistant', content: result.content,
+    metadata: result.reasoningContent ? { reasoning_content: result.reasoningContent } : null
+  });
   emitEvent(run.id, 'assistant_message', { content: result.content, model: run.executor_model });
 }
 
@@ -588,7 +602,8 @@ async function reviewPersistentWork(run, signal) {
     cacheScope: `reviewer:${run.id}:${run.reviewer_model}`,
     messages: context.messages,
     responseFormat: { type: 'json_object' },
-    signal
+    signal,
+    onReasoning: (token) => emitEvent(run.id, 'reasoning_token', { token, model: run.reviewer_model, reviewer: true, segment: `review:${run.iteration || 1}` })
   });
   if (result.usage) emitEvent(run.id, 'model_usage', { model: run.reviewer_model, reviewer: true, ...result.usage });
   let parsed;
@@ -609,6 +624,7 @@ async function reviewPersistentWork(run, signal) {
   // often just notes). Only a clearly low-confidence claim continues.
   const verifiedComplete = parsed.status === 'complete' && (confidence === null || confidence >= 0.5);
   return {
+    reasoning_content: result.reasoningContent || '',
     status: verifiedComplete ? 'complete' : 'continue',
     findings,
     next_instruction: typeof parsed.next_instruction === 'string' ? parsed.next_instruction : '',
@@ -695,7 +711,8 @@ async function generatePlan(run, signal) {
   const result = await streamCompletion({
     model: run.executor_model, messages, reasoningLevel: run.reasoning_level,
     cacheScope: `plan:${run.conversation_id}:${run.executor_model}`, signal,
-    onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model, segment: 'plan' })
+    onToken: (token) => emitEvent(run.id, 'token', { token, model: run.executor_model, segment: 'plan' }),
+    onReasoning: (token) => emitEvent(run.id, 'reasoning_token', { token, model: run.executor_model, segment: 'plan' })
   });
   if (result.usage) emitEvent(run.id, 'model_usage', { model: run.executor_model, plan: true, ...result.usage });
   const planText = result.content.trim();
@@ -705,7 +722,10 @@ async function generatePlan(run, signal) {
     plan_text: planText, todo_json: JSON.stringify(todos),
     status: 'awaiting_approval', updated_at: new Date().toISOString()
   });
-  appendMessage({ conversationId: run.conversation_id, runId: run.id, role: 'assistant', content: planText });
+  appendMessage({
+    conversationId: run.conversation_id, runId: run.id, role: 'assistant', content: planText,
+    metadata: result.reasoningContent ? { reasoning_content: result.reasoningContent } : null
+  });
   emitEvent(run.id, 'plan', { plan: planText, steps });
   emitEvent(run.id, 'todo_update', { todos });
   emitEvent(run.id, 'status', { status: 'awaiting_approval' });

@@ -140,6 +140,7 @@ function App() {
   const [currentRun, setCurrentRun] = useState<Run | null>(null);
   const [events, setEvents] = useState<LiveEvent[]>([]);
   const [streamingText, setStreamingText] = useState('');
+  const [streamingThinking, setStreamingThinking] = useState('');
   const [prompt, setPrompt] = useState('');
   const [durationHours, setDurationHours] = useState(3);
   const [chatModel, setChatModel] = useState('glm-5.3-flash');
@@ -186,7 +187,7 @@ function App() {
   const loadedRunRef = useRef<string | null>(null);
   const freshRunRef = useRef<string | null>(null);
   const streamingStateRef = useRef<StreamingState>(createStreamingState());
-  const resetStreaming = () => { streamingStateRef.current = createStreamingState(); setStreamingText(''); };
+  const resetStreaming = () => { streamingStateRef.current = createStreamingState(); setStreamingText(''); setStreamingThinking(''); };
 
   const availableModels = useMemo(() => models.length ? models.filter(model => !/(^|[/_-])(bge|embed|embedding|rerank)([/_-]|$)|embedding|reranker/i.test(model.id)) : [
     { id: 'glm-5.3-flash' }, { id: 'deepseek-v4-flash' }
@@ -490,6 +491,7 @@ function App() {
       // shown as saved messages), so prior segments never repeat.
       if (!applyStreamingEvent(streamingStateRef.current, event)) return;
       setStreamingText(streamingStateRef.current.text);
+      setStreamingThinking(streamingStateRef.current.thinking);
       setEvents(old => [...old.slice(-399), event]);
       if (event.type === 'round' && typeof event.iteration === 'number') setCurrentRun(old => old ? { ...old, iteration: event.iteration as number } : old);
       if (event.type === 'status' && event.status) {
@@ -544,6 +546,7 @@ function App() {
           if (cancelled) return; setEvents(history.events); after = history.lastEventId; historyLoaded = true;
           streamingStateRef.current = streamingStateFromHistory(history.events);
           setStreamingText(streamingStateRef.current.text);
+          setStreamingThinking(streamingStateRef.current.thinking);
           const latestStatus = [...history.events].reverse().find(event => event.type === 'status' && event.status)?.status;
           if (latestStatus) setCurrentRun(old => old ? { ...old, status: latestStatus as RunStatus } : old);
           if (latestStatus && ['completed', 'failed', 'cancelled'].includes(latestStatus)) { terminal = true; loadMessages(currentRun.conversation_id).catch(() => undefined); return; }
@@ -622,7 +625,7 @@ function App() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages, streamingText, events.length]);
+  }, [messages, streamingText, streamingThinking, events.length]);
 
   const toggleFavourite = (id: string) => setFavourites(old => {
     const next = old.includes(id) ? old.filter(item => item !== id) : [...old, id];
@@ -781,15 +784,16 @@ function App() {
   }, []);
 
   const subagents = (() => {
-    const map = new Map<string, { id: string; task: string; model: string; status: string; tools: number; result: string }>();
+    const map = new Map<string, { id: string; task: string; model: string; status: string; tools: number; result: string; thinking: string }>();
     for (const event of events) {
       const id = typeof event.subagent_id === 'string' ? event.subagent_id : null;
       if (!id) continue;
-      const entry = map.get(id) || { id, task: '', model: '', status: 'running', tools: 0, result: '' };
+      const entry = map.get(id) || { id, task: '', model: '', status: 'running', tools: 0, result: '', thinking: '' };
       if (event.type === 'subagent_start') { entry.task = String(event.task || ''); entry.model = String(event.model || ''); entry.status = 'running'; }
       if (event.type === 'tool_end') entry.tools += 1;
       if (event.type === 'subagent_complete') { entry.status = 'done'; entry.result = String(event.result || ''); }
       if (event.type === 'subagent_error') { entry.status = 'failed'; entry.result = String(event.message || ''); }
+      if (event.type === 'subagent_reasoning_token' && typeof event.token === 'string') entry.thinking = (entry.thinking || '') + event.token;
       map.set(id, entry);
     }
     return [...map.values()];
@@ -1115,7 +1119,7 @@ function App() {
               </div>}
 
               <div className="conversation-scroll">
-                {messages.length === 0 && !streamingText ? (
+                {messages.length === 0 && !streamingText && !streamingThinking ? (
                   <div className="welcome-state">
                     <div className="welcome-orbit"><div className="brand-mark hero"><Sparkles size={25} /></div><span className="orbit-dot dot-a" /><span className="orbit-dot dot-b" /></div>
                     <div className="eyebrow">AGENTFORGE WORKSPACE</div>
@@ -1142,8 +1146,8 @@ function App() {
                     {chatTimeline.map(item => item.kind === 'message'
                       ? <MessageBubble key={item.message.id} message={item.message} />
                       : <ToolEvent key={item.key} event={item.event} paired={item.paired} streamedOutput={item.streamedOutput} />)}
-                    {streamingText && <div className="message assistant-message"><div className="message-avatar"><Sparkles size={15} /></div><div className="message-content"><div className="message-meta"><strong>AgentForge</strong><span className="live-label"><i /> Generating</span></div><div className="message-text">{streamingText}<span className="cursor-block" /></div></div></div>}
-                    {runLive && !streamingText && <div className="thinking-row"><div className="thinking-dots"><i /><i /><i /></div><span>{currentRun.status === 'paused' ? 'Persistent run paused' : currentRun.mode === 'persistent' ? 'Working through the next cycle…' : 'Thinking…'}</span></div>}
+                    {(streamingText || streamingThinking) && <div className="message assistant-message"><div className="message-avatar"><Sparkles size={15} /></div><div className="message-content"><div className="message-meta"><strong>AgentForge</strong><span className="live-label"><i /> {streamingText ? 'Generating' : 'Thinking'}</span></div>{streamingThinking && <ThinkingDetails text={streamingThinking} live />}{streamingText && <div className="message-text">{streamingText}<span className="cursor-block" /></div>}</div></div>}
+                    {runLive && !streamingText && !streamingThinking && <div className="thinking-row"><div className="thinking-dots"><i /><i /><i /></div><span>{currentRun.status === 'paused' ? 'Persistent run paused' : currentRun.mode === 'persistent' ? 'Working through the next cycle…' : 'Thinking…'}</span></div>}
                     <div ref={bottomRef} />
                   </div>
                 )}
@@ -1176,6 +1180,7 @@ function App() {
                       {(latestReview.findings || []).map((finding, i) => (
                         <div className="finding" key={i}><CheckCircle2 size={13} />{finding}</div>
                       ))}
+                      {typeof latestReview.reasoning_content === 'string' && latestReview.reasoning_content && <ThinkingDetails text={latestReview.reasoning_content} />}
                       {latestReview.next_instruction && (
                         <div className="next-instruction"><span>NEXT DIRECTIVE</span>{latestReview.next_instruction}</div>
                       )}
@@ -1186,7 +1191,7 @@ function App() {
                 </div>}
                 {currentRun.status === 'awaiting_approval' && <div className="inspector-section"><div className="section-title"><span>PLAN — APPROVE TO EXECUTE</span></div><div className="plan-card"><div className="message-text"><ReactMarkdown remarkPlugins={[remarkGfm]}>{planText}</ReactMarkdown></div><div className="plan-actions"><button className="primary-button" onClick={() => control('approve_plan')}><Check size={14} /> Approve plan</button><button className="danger-button" onClick={() => control('reject_plan')}><X size={14} /> Reject</button></div></div></div>}
                 {todos.length > 0 && <div className="inspector-section"><div className="section-title"><span>TODO / PROGRESS</span><span>{todos.filter(todo => todo.status === 'done').length}/{todos.length}</span></div><div className="todo-list">{todos.map((todo, i) => <div key={i} className={`todo-item ${todo.status}`}><span className="todo-check">{todo.status === 'done' ? <Check size={12} /> : todo.status === 'in_progress' ? <LoaderCircle className="spin" size={12} /> : <span className="todo-dot" />}</span><span>{todo.title}</span></div>)}</div></div>}
-                {subagents.length > 0 && <div className="inspector-section"><div className="section-title"><span>SUBAGENTS</span><span>{subagents.filter(agent => agent.status === 'running').length} running</span></div><div className="subagent-panel">{subagents.map(agent => <div key={agent.id} className={`subagent-card ${agent.status}`}><div className="subagent-head"><Bot size={13} /><strong>{agent.model || 'subagent'}</strong><span className={`status-pill ${agent.status === 'done' ? 'completed' : agent.status === 'failed' ? 'failed' : 'running'}`}><i />{agent.status}</span></div><p>{agent.task}</p><small>{agent.tools} tool calls{agent.result ? ' · ' + agent.result.slice(0, 160) : ''}</small></div>)}</div></div>}
+                {subagents.length > 0 && <div className="inspector-section"><div className="section-title"><span>SUBAGENTS</span><span>{subagents.filter(agent => agent.status === 'running').length} running</span></div><div className="subagent-panel">{subagents.map(agent => <div key={agent.id} className={`subagent-card ${agent.status}`}><div className="subagent-head"><Bot size={13} /><strong>{agent.model || 'subagent'}</strong><span className={`status-pill ${agent.status === 'done' ? 'completed' : agent.status === 'failed' ? 'failed' : 'running'}`}><i />{agent.status}</span></div><p>{agent.task}</p>{agent.thinking && <ThinkingDetails text={agent.thinking} live={agent.status === 'running'} />}<small>{agent.tools} tool calls{agent.result ? ' · ' + agent.result.slice(0, 160) : ''}</small></div>)}</div></div>}
                 {contextUsage && <div className="inspector-section"><div className="section-title"><span>CONTEXT — THIS CHAT</span></div><div className="context-bar"><i style={{ width: Math.max(1, Math.min(100, contextUsage.percent)) + '%' }} /></div><div className="detail-list"><div><span>Estimated tokens</span><strong>{contextUsage.estimatedTokens.toLocaleString()} / {contextUsage.thresholdTokens.toLocaleString()}</strong></div><div><span>Compaction limit</span><strong>{contextUsage.percent}%{contextUsage.compacted ? ' · compacted' : ''}</strong></div>{contextUsage.cachedShare != null && <div><span>Cached input</span><strong>{Math.round(contextUsage.cachedShare)}%</strong></div>}</div></div>}
                 {contextUsage?.usage && contextUsage.usage.calls > 0 && <div className="inspector-section"><div className="section-title"><span>TOKENS / COST / CACHE</span></div><div className="detail-list"><div><span>Model calls</span><strong>{contextUsage.usage.calls}</strong></div><div><span>Input tokens</span><strong>{contextUsage.usage.promptTokens.toLocaleString()}</strong></div><div><span>Output tokens</span><strong>{contextUsage.usage.completionTokens.toLocaleString()}</strong></div><div><span>Cached input</span><strong>{contextUsage.usage.cachedShare ?? 0}%</strong></div><div><span>Cost</span><strong>${contextUsage.usage.costUsd.toFixed(4)}</strong></div>{Object.entries(contextUsage.usage.byModel).map(([model, bucket]) => <div key={model}><span className="mono">{model}</span><strong>{bucket.calls} calls · ${bucket.costUsd.toFixed(4)}</strong></div>)}</div></div>}
                 {resources && <div className="inspector-section"><div className="section-title"><span>SANDBOX RESOURCES</span><span>{resources.state}</span></div>{resources.resources ? <div className="resource-list">{([['CPU load', resources.resources.cpuLoadPercent, ''], ['RAM', resources.resources.ramPercent, Math.round(resources.resources.ramUsedMb / 102.4) / 10 + ' / ' + Math.round(resources.resources.ramTotalMb / 102.4) / 10 + ' GB'], ['Disk', resources.resources.diskPercent, Math.round(resources.resources.diskUsedMb / 102.4) / 10 + ' / ' + Math.round(resources.resources.diskTotalMb / 102.4) / 10 + ' GB']] as Array<[string, number, string]>).map(([label, percent, detail]) => <div key={label} className="resource-row"><div className="context-usage-row"><span>{label}</span><strong>{percent}%{detail ? ' · ' + detail : ''}</strong></div><div className="context-bar"><i style={{ width: Math.max(1, Math.min(100, percent)) + '%' }} /></div></div>)}</div> : <div className="inspector-empty"><Server size={16} /><span>Sandbox {resources.state} — auto-pauses when idle, resumes on next run.</span></div>}</div>}
@@ -1233,11 +1238,23 @@ function ToolEvent({ event, paired, streamedOutput }: { event: LiveEvent; paired
   </div>;
 }
 
+// Model thinking/reasoning, collapsed by default: tap/click to open.
+// Native <details> so it works with keyboard and touch, no state needed.
+function ThinkingDetails({ text, live = false }: { text: string; live?: boolean }) {
+  if (!text.trim()) return null;
+  return <details className="thinking-details">
+    <summary><Brain size={13} /><span>{live ? 'Thinking…' : 'Thinking'}</span><ChevronDown size={13} className="thinking-chevron" /></summary>
+    <div className="thinking-body">{text}</div>
+  </details>;
+}
+
 function MessageBubble({ message }: { message: Message }) {
   const isUser = message.role === 'user';
+  const thinking = !isUser && typeof message.metadata?.reasoning_content === 'string'
+    ? message.metadata.reasoning_content : '';
   return <div className={`message ${isUser ? 'user-message' : 'assistant-message'}`}>
     <div className={`message-avatar ${isUser ? 'user-avatar' : ''}`}>{isUser ? 'You' : <Sparkles size={15} />}</div>
-    <div className="message-content"><div className="message-text"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div><div className="wa-msg-time">{fmtTime(message.created_at)}{isUser && <CheckCheck size={15} className="wa-ticks" />}</div></div>
+    <div className="message-content">{thinking && <ThinkingDetails text={thinking} />}{message.content.trim() && <div className="message-text"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div>}<div className="wa-msg-time">{fmtTime(message.created_at)}{isUser && <CheckCheck size={15} className="wa-ticks" />}</div></div>
   </div>;
 }
 
