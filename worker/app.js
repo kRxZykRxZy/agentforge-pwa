@@ -374,7 +374,6 @@ export async function handleRequest(request, ctx = {}) {
       if (sub === 'follow-up' && method === 'POST') {
         const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
         if (!prompt) return err('Follow-up prompt is required.');
-        if (prompt.length > 20000) return err('Follow-up is too long.', 413);
         const active = getActiveRunForConversation(id);
         if (!active) return err('No active persistent run is attached to this conversation. Start a new Agent or Persistent run instead.', 409);
         appendMessage({ conversationId: id, runId: active.id, role: 'user', content: prompt });
@@ -398,7 +397,6 @@ export async function handleRequest(request, ctx = {}) {
       const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
       if (!prompt) return err('Enter a prompt to start.');
       if (mode !== 'chat' && !process.env.DAYTONA_API_KEY) return err('DAYTONA_API_KEY is not configured on the backend.', 503);
-      if (prompt.length > 30000) return err('Prompt exceeds 30,000 characters.', 413);
       let conversation = null;
       if (body?.conversationId) {
         conversation = db.prepare('SELECT * FROM conversations WHERE id = ?').get(String(body.conversationId)) || null;

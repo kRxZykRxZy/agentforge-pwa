@@ -35,7 +35,7 @@ const configuredMaxHours = Number(process.env.PERSISTENT_MAX_HOURS ?? 24);
 const maxHours = Number.isFinite(configuredMaxHours) ? Math.max(1, Math.min(24, Math.floor(configuredMaxHours))) : 24;
 
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '50mb' }));
 app.use(cookieParser());
 app.disable('x-powered-by');
 app.use((req, res, next) => {
@@ -338,7 +338,6 @@ app.post('/api/runs', (req, res) => {
   const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
   if (!prompt) return res.status(400).json({ error: 'Enter a prompt to start.' });
   if (mode !== 'chat' && !process.env.DAYTONA_API_KEY) return res.status(503).json({ error: 'DAYTONA_API_KEY is not configured on the backend.' });
-  if (prompt.length > 30000) return res.status(413).json({ error: 'Prompt exceeds 30,000 characters.' });
 
   let conversation = null;
   if (req.body?.conversationId) {
@@ -384,7 +383,6 @@ app.post('/api/runs', (req, res) => {
 app.post('/api/conversations/:id/follow-up', (req, res) => {
   const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
   if (!prompt) return res.status(400).json({ error: 'Follow-up prompt is required.' });
-  if (prompt.length > 20000) return res.status(413).json({ error: 'Follow-up is too long.' });
   const active = getActiveRunForConversation(req.params.id);
   if (!active) return res.status(409).json({ error: 'No active persistent run is attached to this conversation. Start a new Agent or Persistent run instead.' });
   appendMessage({ conversationId: req.params.id, runId: active.id, role: 'user', content: prompt });
